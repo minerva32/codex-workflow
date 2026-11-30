@@ -2,9 +2,10 @@
 
 WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live task graph in the Codex side panel and follows the stages of a chat.
 
-- Watch parallel subagents start, finish, or stop. Each worker node shows its Codex nickname or task name.
+- Watch parallel subagents start, finish, or stop. Each worker node shows its recorded Codex task name. The details also show its nickname when available.
 - Click a node to read its progress, result, or blocker. Retries reuse the same node and preserve previous attempts in a collapsed section.
 - Follow the active wave with the crosshair or drag the graph background to look around. The panel follows the Codex theme.
+- Keep one WorkFlow tab open across follow-ups in the same chat. The graph updates as new stages are prepared.
 
 ## Install on macOS
 

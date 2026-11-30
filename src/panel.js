@@ -1,6 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "WorkFlow", version: "1.1.0" }, {}, { autoResize: false });
+const app = new App({ name: "WorkFlow", version: "1.1.1" }, {}, { autoResize: false });
+let activeRun;
 
 function applyTheme(context) {
   if (context?.theme === "dark" || context?.theme === "light") {
@@ -9,6 +10,14 @@ function applyTheme(context) {
 }
 
 app.onhostcontextchanged = applyTheme;
+app.onteardown = async () => {
+  const run = activeRun;
+  activeRun = undefined;
+  if (run?.panelKey && run?.panelId) {
+    await app.callServerTool({ name: "release_workflow_panel", arguments: run }).catch(() => {});
+  }
+  return {};
+};
 app.ontoolresult = async (result) => {
   const placeholder = document.querySelector("#workflow-loading");
   if (!placeholder) return;
@@ -19,8 +28,10 @@ app.ontoolresult = async (result) => {
     placeholder.textContent = "WorkFlow를 불러오지 못했습니다.";
     return;
   }
+  activeRun = run;
   placeholder.replaceWith(initial);
   globalThis.startWorkflowPanel(async () => {
+    if (!activeRun) return "";
     const selection = document.querySelector(".node[aria-pressed='true']");
     const selected = Number(selection?.dataset.step);
     const moving = [...document.querySelectorAll(".edge.running")]

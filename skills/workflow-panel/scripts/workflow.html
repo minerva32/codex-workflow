@@ -200,7 +200,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     const after = [...nodes.values()].filter(candidate => dependencies(candidate).includes(selected.dataset.step));
     detail.querySelector('h2').textContent = nodeName(selected);
     detail.querySelector('.state').textContent = selected.querySelector('.state').textContent;
-    const assignee = selected.querySelector('.node-assignee')?.textContent ?? '';
+    const worker = selected.querySelector('.node-assignee');
+    const assignee = worker?.title || worker?.textContent || '';
     const assigneeDetail = detail.querySelector('.detail-assignee');
     if (assigneeDetail) {
       assigneeDetail.querySelector('strong').textContent = assignee;
@@ -230,7 +231,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
         history.querySelector('ol').replaceChildren(...attempts.reverse().map(attempt => {
           const item = document.createElement('li');
           const title = document.createElement('strong');
-          title.textContent = [`${attempt.attempt}차 시도`, attempt.state, attempt.assignee].filter(Boolean).join(' · ');
+          const worker = [...new Set([attempt.assignee_task, attempt.assignee].filter(Boolean))].join(' · ');
+          title.textContent = [`${attempt.attempt}차 시도`, attempt.state, worker].filter(Boolean).join(' · ');
           item.append(title);
           if (attempt.summary) {
             const text = document.createElement('p');
@@ -443,7 +445,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       if (update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
       for (const selector of ['.node-name', '.state']) node.querySelector(selector).textContent = update.querySelector(selector).textContent;
       const assignee = node.querySelector('.node-assignee');
-      if (assignee) assignee.textContent = update.querySelector('.node-assignee').textContent;
+      if (assignee) assignee.replaceWith(update.querySelector('.node-assignee'));
       const description = node.parentElement.querySelector('.sr-only');
       if (description) description.textContent = update.parentElement.querySelector('.sr-only').textContent;
       if (stateChanged && motionEnabled()) {

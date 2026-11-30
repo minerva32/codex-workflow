@@ -1,6 +1,6 @@
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -11,11 +11,12 @@ import { z } from "zod";
 
 const home = join(homedir(), ".codex");
 const uiUri = "ui://workflow-dag/panel.html";
-const server = new McpServer({ name: "workflow_dag", version: "1.1.0" });
+const server = new McpServer({ name: "workflow_dag", version: "1.1.1" });
 const watchedRun = z.object({
   threadId: z.uuid(),
   viewerUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/[A-Za-z0-9_-]{27}\/workflow$/),
 });
+const panelRun = watchedRun.extend({ panelKey: z.uuid().optional(), panelId: z.uuid().optional() });
 const observedPanel = z.object({
   mode: z.enum(["inline", "fullscreen", "pip"]).optional(),
   selected: z.number().int().positive().optional(),
@@ -30,14 +31,25 @@ const observedPanel = z.object({
 });
 const lastObservation = new Map();
 
-async function readSnapshot({ threadId, viewerUrl }) {
+async function readViewer({ threadId, viewerUrl, panelKey }) {
   const path = join(home, "workflow-panels", threadId);
   const viewer = JSON.parse(await readFile(join(path, "viewer.json"), "utf8"));
-  if (viewer.url !== viewerUrl) throw new Error("This workflow viewer is no longer current.");
+  if (panelKey ? viewer.panelKey !== panelKey : viewer.url !== viewerUrl) {
+    throw new Error("This workflow viewer is no longer current.");
+  }
+  return { path, viewer };
+}
+
+async function readMain(path) {
   const html = await readFile(join(path, "workflow.html"), "utf8");
   const main = html.match(/<main>[^]*?<\/main>/)?.[0];
   if (!main || Buffer.byteLength(main) > 1024 * 1024) throw new Error("Invalid workflow snapshot.");
   return main;
+}
+
+async function readSnapshot(run) {
+  const { path } = await readViewer(run);
+  return readMain(path);
 }
 
 function snapshotVersion(main) {
@@ -77,7 +89,7 @@ registerAppResource(server, "WorkFlow", uiUri, { mimeType: RESOURCE_MIME_TYPE },
 
 registerAppTool(server, "open_workflow", {
   title: "WorkFlow",
-  description: "Open this chat's prepared live workflow DAG before spawning parallel Codex subagents. Use the thread ID and viewer URL from the already-running workflow panel watcher.",
+  description: "Open this chat's first WorkFlow tab only when the workflow script returns openPanel: true, or when the user explicitly asks to reopen it. Existing tabs update from the same chat's snapshots; each new turn does not need another opener call.",
   inputSchema: watchedRun,
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   _meta: {
@@ -85,26 +97,47 @@ registerAppTool(server, "open_workflow", {
     "openai/ui": { preferredModelDisplayMode: "fullscreen" },
   },
 }, async (run) => {
-  const main = await readSnapshot(run);
-  return { content: [{ type: "text", text: "WorkFlow를 표시할 준비가 됐습니다." }], _meta: { run, main, version: snapshotVersion(main) } };
+  const { path, viewer } = await readViewer(run);
+  const main = await readMain(path);
+  const panel = { ...run, panelKey: viewer.panelKey, panelId: randomUUID() };
+  return { content: [{ type: "text", text: "WorkFlow를 표시할 준비가 됐습니다." }], _meta: { run: panel, main, version: snapshotVersion(main) } };
 });
 
 registerAppTool(server, "read_workflow_snapshot", {
   title: "WorkFlow 상태 갱신",
-  inputSchema: watchedRun.extend({ observed: observedPanel, after: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
+  inputSchema: panelRun.extend({ observed: observedPanel, after: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
   annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
   _meta: { ui: { visibility: ["app"] } },
 }, async ({ observed, after, ...run }) => {
   const main = await readSnapshot(run);
+  const path = join(home, "workflow-panels", run.threadId);
+  if (run.panelKey && run.panelId && observed.mode === "fullscreen") {
+    const presence = join(path, "panel-presence");
+    await mkdir(presence, { recursive: true, mode: 0o700 });
+    await writeFile(join(presence, run.panelId), "", { mode: 0o600 });
+  }
   const receipt = JSON.stringify(observed);
-  if (lastObservation.get(run.viewerUrl) !== receipt) {
-    lastObservation.set(run.viewerUrl, receipt);
-    await appendFile(join(home, "workflow-panels", run.threadId, "app-events.jsonl"),
+  const observer = run.panelId ?? run.viewerUrl;
+  if (lastObservation.get(observer) !== receipt) {
+    lastObservation.set(observer, receipt);
+    await appendFile(join(path, "app-events.jsonl"),
       `${JSON.stringify({ at: new Date().toISOString(), ...observed })}\n`, { mode: 0o600 });
   }
   const next = after && snapshotVersion(main) === after ? await waitForSnapshot(run, after) : main;
   const version = snapshotVersion(next);
   return { content: [], structuredContent: { version, main: version === after ? "" : next } };
+});
+
+registerAppTool(server, "release_workflow_panel", {
+  title: "WorkFlow 탭 닫기",
+  inputSchema: watchedRun.extend({ panelKey: z.uuid(), panelId: z.uuid() }),
+  annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  _meta: { ui: { visibility: ["app"] } },
+}, async (run) => {
+  const { path } = await readViewer(run);
+  await rm(join(path, "panel-presence", run.panelId), { force: true });
+  lastObservation.delete(run.panelId);
+  return { content: [] };
 });
 
 await server.connect(new StdioServerTransport());

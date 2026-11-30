@@ -4,7 +4,6 @@
 import argparse
 from contextlib import ExitStack
 import fcntl
-from hashlib import sha256
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -15,10 +14,10 @@ import secrets
 import subprocess
 import sys
 import tempfile
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.error import URLError
 from urllib.request import urlopen
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 STATUSES = {"pending": "대기", "in_progress": "진행 중", "verifying": "검증 중", "completed": "완료",
@@ -66,6 +65,7 @@ def remember_attempt(step, previous):
     if any(item["attempt"] == attempt for item in history):
         return
     history.append({"attempt": attempt, "state": STATUSES[previous["status"]], "assignee": previous.get("assignee", ""),
+                    "assignee_task": previous.get("assignee_task", ""),
                     "summary": previous.get("result") or previous.get("progress") or previous.get("detail", "")})
 
 
@@ -84,8 +84,10 @@ def restore_history(plan, path):
         step["history"] = old.get("history", [])
         if attempt > old_attempt:
             remember_attempt(step, old)
-        elif step["status"] != "pending" and "assignee" in old:
-            step["assignee"] = old["assignee"]
+        elif step["status"] != "pending":
+            for field in ("assignee", "assignee_task"):
+                if field in old:
+                    step.setdefault(field, old[field])
 
 
 def render(plan, template):
@@ -107,7 +109,9 @@ def render(plan, template):
             raise ValueError(f"Stage {number} must have a positive attempt number.")
         state = ("재작업 · " if attempt > 1 and status in ACTIVE | {"pending"} else "") + STATUSES[status]
         name = escape(step["name"])
-        assignee = escape(step.get("assignee", ""))
+        nickname = step.get("assignee", "")
+        assignee_task = step.get("assignee_task") or nickname
+        assignee_label = f"{assignee_task} ({nickname})" if nickname and nickname != assignee_task else assignee_task
         detail = escape(step.get("detail", ""))
         progress_text = escape(step.get("progress", ""))
         result_text = escape(step.get("result", ""))
@@ -129,7 +133,7 @@ def render(plan, template):
           data-after="{after}" data-detail="{detail}" data-progress="{progress_text}" data-result="{result_text}" data-history="{history}"
           aria-controls="detail" aria-pressed="false"{described_by}>
     <span class="node-name">{name}</span>
-    <span class="node-meta"><span class="state">{state}</span><span class="node-assignee">{assignee}</span></span>
+    <span class="node-meta"><span class="state">{state}</span><span class="node-assignee" title="{escape(assignee_label)}">{escape(assignee_task)}</span></span>
   </button>
   {relation}
 </li>''')
@@ -210,18 +214,25 @@ def serve(path):
             server.handle_request()
 
 
-def existing_viewer(directory, revision):
-    path = directory / "viewer.json"
-    if not path.exists():
-        return None
-    viewer = json.loads(path.read_text())
-    if viewer.get("revision") != revision:
-        return None
+def viewer_is_reachable(viewer):
     try:
         with urlopen(viewer["url"], timeout=1) as response:
-            return viewer if response.status == 200 else None
-    except (URLError, TimeoutError):
-        return None
+            return response.status == 200
+    except (KeyError, URLError, TimeoutError):
+        return False
+
+
+def panel_is_open(directory):
+    # Allow a hidden app's browser timers to be throttled to once a minute.
+    deadline = time() - 90
+    for lease in (directory / "panel-presence").glob("*"):
+        try:
+            if lease.stat().st_mtime >= deadline:
+                return True
+            lease.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+    return False
 
 
 def arm_transcript(file):
@@ -342,7 +353,8 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             seen_children.add(child)
             accepted_threads[key] = child
             nickname = agent_nickname(child, transcript, sessions)
-            step["assignee"] = nickname or agent.rsplit("/", 1)[-1]
+            step["assignee_task"] = agent.rsplit("/", 1)[-1]
+            step["assignee"] = nickname or step["assignee_task"]
             if not nickname:
                 nickname_retry[child] = monotonic() + 1
         elif status not in TERMINAL or accepted_threads.get(key) != child or step["status"] not in ACTIVE:
@@ -396,7 +408,6 @@ def main():
     html = directory / "workflow.html"
     state = directory / "workflow-state.json"
     template = TEMPLATE.read_text(encoding="utf-8")
-    revision = sha256(template.encode("utf-8")).hexdigest()
     plan = json.load(sys.stdin)
 
     def publish():
@@ -433,16 +444,20 @@ def main():
             turn = arm_transcript(file)
         restore_history(plan, state)
         publish()
-        viewer = existing_viewer(directory, revision)
-        if viewer is None:
+        viewer_state = directory / "viewer.json"
+        viewer = json.loads(viewer_state.read_text()) if viewer_state.exists() else {}
+        panel_key = viewer.get("panelKey") or str(uuid4())
+        if not viewer_is_reachable(viewer):
             process = subprocess.Popen([sys.executable, __file__, "--serve", str(html)],
                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, start_new_session=True, text=True)
             with process.stdout:
                 viewer = json.loads(process.stdout.readline())
-            viewer["revision"] = revision
-            atomic_write(directory / "viewer.json", json.dumps(viewer))
-        print(json.dumps({"url": viewer["url"], "path": str(html)}), flush=True)
+        if viewer.get("panelKey") != panel_key:
+            viewer["panelKey"] = panel_key
+            atomic_write(viewer_state, json.dumps(viewer))
+        print(json.dumps({"url": viewer["url"], "path": str(html),
+                          "openPanel": not panel_is_open(directory)}), flush=True)
         if args.watch_agents:
             track_agents(file, turn, plan["steps"], workers, publish,
                          directory / "agent-reports", transcript, sessions)

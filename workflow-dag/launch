@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+server="${PLUGIN_ROOT:-$(dirname "$0")}/dist/server.mjs"
+if [ -x /opt/homebrew/bin/node ]; then
+  exec /opt/homebrew/bin/node "$server"
+fi
+exec node "$server"

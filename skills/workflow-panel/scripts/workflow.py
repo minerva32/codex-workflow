@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Persist a workflow snapshot and serve only that file to a local viewer."""
+
+import argparse
+from contextlib import ExitStack
+import fcntl
+from hashlib import sha256
+from html import escape
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from time import monotonic, sleep
+from urllib.error import URLError
+from urllib.request import urlopen
+from uuid import UUID
+
+
+STATUSES = {"pending": "대기", "in_progress": "진행 중", "verifying": "검증 중", "completed": "완료",
+            "failed": "실패", "blocked": "막힘", "cancelled": "중단"}
+TEMPLATE = Path(__file__).with_name("workflow.html")
+AGENT_STATES = {"started": "in_progress", "completed": "completed", "failed": "failed",
+                "interrupted": "cancelled", "cancelled": "cancelled"}
+TERMINAL = {"completed", "failed", "blocked", "cancelled"}
+ACTIVE = {"in_progress", "verifying"}
+
+
+def atomic_write(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w",
+                                     encoding="utf-8") as output:
+        output.write(content)
+        temporary = Path(output.name)
+    temporary.replace(path)
+
+
+def report_agent(directory, child, update):
+    limits = {"progress": 240, "result": 700}
+    if not isinstance(update, dict) or not update or update.keys() - (limits.keys() | {"phase", "outcome"}):
+        raise ValueError("Report progress, result, phase, or outcome only.")
+    for field, limit in limits.items():
+        if field in update and (not isinstance(update[field], str) or len(update[field]) > limit):
+            raise ValueError(f"{field} must be text of at most {limit} characters.")
+    if "phase" in update and update["phase"] not in ACTIVE:
+        raise ValueError("Invalid active phase.")
+    if "outcome" in update and update["outcome"] not in TERMINAL:
+        raise ValueError("Invalid terminal outcome.")
+    if not (directory / "viewer.json").is_file():
+        raise ValueError("No prepared workflow for the parent chat.")
+    reports = directory / "agent-reports"
+    reports.mkdir(exist_ok=True, mode=0o700)
+    path = reports / f"{child}.json"
+    current = json.loads(path.read_text()) if path.exists() else {}
+    atomic_write(path, json.dumps(current | update, ensure_ascii=False))
+
+
+def remember_attempt(step, previous):
+    if previous["status"] not in TERMINAL:
+        return
+    history = step.setdefault("history", [])
+    attempt = previous.get("attempt", 1)
+    if any(item["attempt"] == attempt for item in history):
+        return
+    history.append({"attempt": attempt, "state": STATUSES[previous["status"]], "assignee": previous.get("assignee", ""),
+                    "summary": previous.get("result") or previous.get("progress") or previous.get("detail", "")})
+
+
+def restore_history(plan, path):
+    try:
+        previous = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    if previous["title"] != plan["title"]:
+        return
+    for step, old in zip(plan["steps"], previous["steps"]):
+        attempt = step.get("attempt", 1)
+        old_attempt = old.get("attempt", 1)
+        if step["name"] != old["name"] or attempt < old_attempt:
+            continue
+        step["history"] = old.get("history", [])
+        if attempt > old_attempt:
+            remember_attempt(step, old)
+        elif step["status"] != "pending" and "assignee" in old:
+            step["assignee"] = old["assignee"]
+
+
+def render(plan, template):
+    title = escape(plan["title"])
+    steps = plan["steps"]
+    if not steps:
+        raise ValueError("Provide at least one workflow stage.")
+    completed = sum(step["status"] == "completed" for step in steps)
+    running = sum(step["status"] in ACTIVE for step in steps)
+    progress = f"{completed} / {len(steps)} 완료"
+    if running:
+        progress = f"{running}개 실행 중 · {progress}"
+    lanes = []
+    wave_by_step = []
+    for number, step in enumerate(steps, start=1):
+        status = step["status"]
+        attempt = step.get("attempt", 1)
+        if type(attempt) is not int or attempt < 1:
+            raise ValueError(f"Stage {number} must have a positive attempt number.")
+        state = ("재작업 · " if attempt > 1 and status in ACTIVE | {"pending"} else "") + STATUSES[status]
+        name = escape(step["name"])
+        assignee = escape(step.get("assignee", ""))
+        detail = escape(step.get("detail", ""))
+        progress_text = escape(step.get("progress", ""))
+        result_text = escape(step.get("result", ""))
+        history = escape(json.dumps(step.get("history", []), ensure_ascii=False))
+        dependencies = step.get("after", [])
+        if any(type(index) is not int or not 1 <= index < number for index in dependencies):
+            raise ValueError(f"Stage {number} must reference earlier prerequisites.")
+        wave = 1 + max((wave_by_step[index - 1] for index in dependencies), default=-1)
+        wave_by_step.append(wave)
+        if wave == len(lanes):
+            lanes.append([])
+        dependencies = dict.fromkeys(dependencies)
+        after = " ".join(map(str, dependencies))
+        upstream = ", ".join(escape(steps[index - 1]["name"]) for index in dependencies)
+        relation = f'<span id="after-{number}" class="sr-only">선행 작업: {upstream}</span>' if upstream else ""
+        described_by = f' aria-describedby="after-{number}"' if upstream else ""
+        lanes[wave].append(f'''<li>
+  <button class="node {status}" type="button" data-step="{number}" data-wave="{wave}" data-attempt="{attempt}"
+          data-after="{after}" data-detail="{detail}" data-progress="{progress_text}" data-result="{result_text}" data-history="{history}"
+          aria-controls="detail" aria-pressed="false"{described_by}>
+    <span class="node-name">{name}</span>
+    <span class="node-meta"><span class="state">{state}</span><span class="node-assignee">{assignee}</span></span>
+  </button>
+  {relation}
+</li>''')
+    rows = "".join(f'''<section class="lane" aria-labelledby="wave-{wave}">
+  <h2 id="wave-{wave}">Wave {wave}</h2>
+  <ul>{''.join(nodes)}</ul>
+</section>''' for wave, nodes in enumerate(lanes, start=1))
+    return template.replace("<!-- workflow -->", f'''
+<main>
+  <header class="top"><p>WorkFlow</p><span>{progress}</span></header>
+  <div class="heading-row">
+    <h1>{title}</h1>
+    <div class="graph-tools">
+      <button type="button" class="follow-toggle" aria-label="진행 중인 작업 자동 따라가기" aria-pressed="true" aria-controls="workflow-graph" title="자동 따라가기 켜짐">
+        <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5.5"/><path d="M10 2v4m0 8v4M2 10h4m8 0h4"/><circle class="follow-dot" cx="10" cy="10" r="1.25" stroke="none"/></svg>
+      </button>
+      <button type="button" class="motion-toggle" aria-label="모션 일시 정지" aria-pressed="false" aria-controls="workflow-graph" title="모션 일시 정지">
+        <svg class="icon pause-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5v10m6-10v10"/></svg>
+        <svg class="icon resume-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m7 4 9 6-9 6z"/></svg>
+      </button>
+    </div>
+  </div>
+  <progress value="{completed}" max="{len(steps)}" aria-label="완료한 단계"></progress>
+  <div class="viewport" role="region" aria-label="WorkFlow 그래프" tabindex="0">
+    <div id="workflow-graph" class="graph" style="--waves:{len(lanes)}">
+      <svg class="edges" aria-hidden="true"></svg>
+      {rows}
+    </div>
+  </div>
+  <section id="detail" class="detail" aria-label="선택한 작업" aria-live="polite">
+    <header><h2></h2><span class="state"></span></header>
+    <p class="detail-assignee" hidden>담당 <strong></strong></p>
+    <div class="stage-update" hidden><h3></h3><p class="summary"></p></div>
+    <details class="attempt-history" hidden>
+      <summary>이전 시도 <span class="attempt-count"></span></summary>
+      <ol></ol>
+    </details>
+    <dl hidden>
+      <div hidden><dt title="선행 작업"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h10m-4-4 4 4-4 4m7-9v10"/></svg><span class="sr-only">선행 작업</span></dt><dd class="upstream"></dd></div>
+      <div hidden><dt title="후속 작업"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5v10m3-5h10m-4-4 4 4-4 4"/></svg><span class="sr-only">후속 작업</span></dt><dd class="downstream"></dd></div>
+    </dl>
+  </section>
+</main>''')
+
+
+def serve(path):
+    route = "/" + secrets.token_urlsafe(20) + "/workflow"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == route and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}":
+                data = path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_error(404)
+
+        def log_message(self, *_):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.timeout = 900
+        server.stop = False
+
+        def stop_on_idle():
+            server.stop = True
+
+        server.handle_timeout = stop_on_idle
+        url = f"http://127.0.0.1:{server.server_port}{route}"
+        print(json.dumps({"url": url}), flush=True)
+        while not server.stop:
+            server.handle_request()
+
+
+def existing_viewer(directory, revision):
+    path = directory / "viewer.json"
+    if not path.exists():
+        return None
+    viewer = json.loads(path.read_text())
+    if viewer.get("revision") != revision:
+        return None
+    try:
+        with urlopen(viewer["url"], timeout=1) as response:
+            return viewer if response.status == 200 else None
+    except (URLError, TimeoutError):
+        return None
+
+
+def arm_transcript(file):
+    turn = None
+    while True:
+        offset = file.tell()
+        line = file.readline()
+        if not line.endswith(b"\n"):
+            file.seek(offset)
+            break
+        event = json.loads(line)
+        payload = event.get("payload", {})
+        if event.get("type") == "event_msg" and payload.get("type") == "task_started":
+            turn = payload.get("turn_id")
+        elif payload.get("turn_id") == turn and payload.get("type") in {"task_complete", "turn_aborted"}:
+            turn = None
+    if not turn:
+        raise ValueError("No active Codex turn was found in this chat's transcript.")
+    return turn
+
+
+def settle_joins(steps):
+    for join in (step for step in steps if step.get("agent_join")):
+        prerequisites = [steps[index - 1]["status"] for index in join["after"]]
+        if all(status in TERMINAL for status in prerequisites):
+            join["status"] = "completed" if all(status == "completed" for status in prerequisites) else "blocked"
+        else:
+            join["status"] = "pending"
+
+
+def agent_nickname(child, transcript, sessions):
+    try:
+        pattern = f"*-{UUID(child)}.jsonl"
+        path = next(transcript.parent.glob(pattern), None) or next(sessions.rglob(pattern), None)
+        if path:
+            with path.open() as file:
+                event = json.loads(file.readline())
+            if event.get("type") == "session_meta":
+                nickname = event.get("payload", {}).get("agent_nickname")
+                if isinstance(nickname, str) and nickname.strip():
+                    return nickname.strip()[:80]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def track_agents(file, turn, steps, workers, publish, reports, transcript, sessions):
+    accepted_threads = {}
+    seen_children = set()
+    report_cache = {}
+    nickname_retry = {}
+    stages = {id(step): step for step in workers.values()}
+
+    def read_report(child):
+        path = reports / f"{child}.json"
+        try:
+            stamp = path.stat().st_mtime_ns
+            if report_cache.get(child, (None,))[0] != stamp:
+                report_cache[child] = (stamp, json.loads(path.read_text()))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+        return report_cache[child][1]
+
+    def refresh_reports():
+        changed = False
+        for key, child in accepted_threads.items():
+            step = stages[key]
+            if step["status"] not in ACTIVE:
+                continue
+            if child in nickname_retry and monotonic() >= nickname_retry[child]:
+                nickname = agent_nickname(child, transcript, sessions)
+                if nickname:
+                    step["assignee"] = nickname
+                    del nickname_retry[child]
+                    changed = True
+                else:
+                    nickname_retry[child] = monotonic() + 1
+            report = read_report(child)
+            for field, value in (("progress", report.get("progress")), ("status", report.get("phase"))):
+                if value is not None and value != step.get(field):
+                    step[field] = value
+                    changed = True
+        if changed:
+            publish()
+
+    deadline = monotonic() + 900
+    while monotonic() < deadline:
+        offset = file.tell()
+        line = file.readline()
+        if not line.endswith(b"\n"):
+            file.seek(offset)
+            refresh_reports()
+            sleep(.15)
+            continue
+        event = json.loads(line)
+        payload = event.get("payload", {})
+        if event.get("type") != "event_msg" or payload.get("turn_id") != turn:
+            continue
+        if payload.get("type") in {"task_complete", "turn_aborted"}:
+            break
+        item = payload.get("item", {})
+        if payload.get("type") != "item_completed" or item.get("type") != "SubAgentActivity":
+            continue
+        agent = item.get("agent_path")
+        status = AGENT_STATES.get(item.get("kind"))
+        child = item.get("agent_thread_id")
+        if agent not in workers or not status or not child:
+            continue
+        step = workers[agent]
+        key = id(step)
+        if status == "in_progress" and step["status"] not in ACTIVE and child not in seen_children:
+            if step["status"] in TERMINAL:
+                remember_attempt(step, step)
+                step["attempt"] = step.get("attempt", 1) + 1
+            if step.get("attempt", 1) > 1:
+                step.pop("progress", None)
+                step.pop("result", None)
+            seen_children.add(child)
+            accepted_threads[key] = child
+            nickname = agent_nickname(child, transcript, sessions)
+            step["assignee"] = nickname or agent.rsplit("/", 1)[-1]
+            if not nickname:
+                nickname_retry[child] = monotonic() + 1
+        elif status not in TERMINAL or accepted_threads.get(key) != child or step["status"] not in ACTIVE:
+            continue
+        else:
+            if nickname_retry.pop(child, None) is not None:
+                nickname = agent_nickname(child, transcript, sessions)
+                if nickname:
+                    step["assignee"] = nickname
+            report = read_report(child)
+            if status == "completed":
+                status = report.get("outcome", status)
+            if report.get("result"):
+                step["result"] = report["result"]
+            elif status == "cancelled":
+                last_progress = report.get("progress") or step.get("progress")
+                step["result"] = "작업 실행이 중단됐습니다."
+                if last_progress:
+                    step["result"] += f"\n마지막 진행 보고\n{last_progress}"
+        step["status"] = status
+        settle_joins(steps)
+        publish()
+        print(json.dumps({"agent": agent, "status": status, "timestamp": event.get("timestamp")}), flush=True)
+        if all(step["status"] in TERMINAL for step in workers.values()):
+            return
+    for step in workers.values():
+        if step["status"] not in TERMINAL:
+            step["status"] = "blocked"
+            step["detail"] = "추적이 종료되어 완료 상태를 확인하지 못했습니다."
+    settle_joins(steps)
+    publish()
+    raise RuntimeError("The turn ended or monitoring expired before all tracked agents reported a terminal event.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--watch-agents", action="store_true", help="Follow Codex subagent lifecycle events for this chat.")
+    parser.add_argument("--report-agent", type=UUID, metavar="PARENT_THREAD_ID", help="Publish this worker's concise progress or result to its tracked parent workflow.")
+    args = parser.parse_args()
+    if args.serve:
+        serve(args.serve)
+        return
+
+    thread = UUID(os.environ["CODEX_THREAD_ID"])
+    root = Path.home() / ".codex" / "workflow-panels"
+    if args.report_agent:
+        report_agent(root / str(args.report_agent), thread, json.load(sys.stdin))
+        return
+    directory = root / str(thread)
+    html = directory / "workflow.html"
+    state = directory / "workflow-state.json"
+    template = TEMPLATE.read_text(encoding="utf-8")
+    revision = sha256(template.encode("utf-8")).hexdigest()
+    plan = json.load(sys.stdin)
+
+    def publish():
+        document = render(plan, template)
+        atomic_write(state, json.dumps(plan, ensure_ascii=False))
+        atomic_write(html, document)
+
+    if args.watch_agents:
+        workers = {}
+        for step in plan["steps"]:
+            if "agent" in step:
+                if step["status"] != "pending":
+                    raise ValueError("Tracked steps must start pending.")
+                retry_agents = step.get("retry_agents", [])
+                if not isinstance(retry_agents, list):
+                    raise ValueError("retry_agents must be a list of task names.")
+                for name in [step["agent"], *retry_agents]:
+                    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+", name) or f"/root/{name}" in workers:
+                        raise ValueError("Tracked agents must have unique task names.")
+                    workers[f"/root/{name}"] = step
+            if step.get("agent_join") and ("agent" in step or not step.get("after") or step["status"] != "pending"):
+                raise ValueError("An agent join must start pending with prerequisites.")
+        if not workers:
+            raise ValueError("Provide at least one tracked agent task name.")
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        sessions = codex_home / "sessions"
+        transcript, = sessions.rglob(f"*-{thread}.jsonl")
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with ExitStack() as resources:
+        lock = resources.enter_context((directory / "viewer.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.watch_agents:
+            file = resources.enter_context(transcript.open("rb"))
+            turn = arm_transcript(file)
+        restore_history(plan, state)
+        publish()
+        viewer = existing_viewer(directory, revision)
+        if viewer is None:
+            process = subprocess.Popen([sys.executable, __file__, "--serve", str(html)],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, start_new_session=True, text=True)
+            with process.stdout:
+                viewer = json.loads(process.stdout.readline())
+            viewer["revision"] = revision
+            atomic_write(directory / "viewer.json", json.dumps(viewer))
+        print(json.dumps({"url": viewer["url"], "path": str(html)}), flush=True)
+        if args.watch_agents:
+            track_agents(file, turn, plan["steps"], workers, publish,
+                         directory / "agent-reports", transcript, sessions)
+
+
+if __name__ == "__main__":
+    main()

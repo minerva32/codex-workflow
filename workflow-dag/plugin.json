@@ -1,0 +1,7 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "workflow-dag",
+  "version": "1.1.0",
+  "description": "Show the existing local Codex workflow DAG in an MCP App tab.",
+  "extensions": {"com.openai": {"interface": {"displayName": "WorkFlow", "shortDescription": "Local live workflow DAG", "longDescription": "View the current Codex workflow and follow subagent progress.", "category": "Developer Tools", "capabilities": ["Interactive"]}}}
+}

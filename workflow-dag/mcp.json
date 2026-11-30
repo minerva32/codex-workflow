@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "workflow_dag": {"type": "stdio", "command": "/bin/sh", "args": ["./launch"], "cwd": "${PLUGIN_ROOT}"}
+  }
+}

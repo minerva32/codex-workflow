@@ -1,0 +1,16 @@
+{
+  "name": "local-workflow-dag-source",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/server.js --bundle --platform=node --target=node22 --format=esm --outfile=workflow-dag/dist/server.mjs && esbuild src/panel.js --bundle --platform=browser --target=chrome130 --format=iife --minify --outfile=workflow-dag/dist/panel.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

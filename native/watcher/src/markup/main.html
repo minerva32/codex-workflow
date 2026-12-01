@@ -1,0 +1,36 @@
+
+<main>
+  <header class="top"><p>WorkFlow</p><span>{progress}</span></header>
+  <div class="heading-row">
+    <h1>{title}</h1>
+    <div class="graph-tools">
+      <button type="button" class="follow-toggle" aria-label="진행 중인 작업 자동 따라가기" aria-pressed="true" aria-controls="workflow-graph" title="자동 따라가기 켜짐">
+        <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5.5"/><path d="M10 2v4m0 8v4M2 10h4m8 0h4"/><circle class="follow-dot" cx="10" cy="10" r="1.25" stroke="none"/></svg>
+      </button>
+      <button type="button" class="motion-toggle" aria-label="모션 일시 정지" aria-pressed="false" aria-controls="workflow-graph" title="모션 일시 정지">
+        <svg class="icon pause-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5v10m6-10v10"/></svg>
+        <svg class="icon resume-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m7 4 9 6-9 6z"/></svg>
+      </button>
+    </div>
+  </div>
+  <progress value="{completed}" max="{step_count}" aria-label="완료한 단계"></progress>
+  <div class="viewport" role="region" aria-label="WorkFlow 그래프" tabindex="0">
+    <div id="workflow-graph" class="graph" style="--waves:{lane_count}">
+      <svg class="edges" aria-hidden="true"></svg>
+      {rows}
+    </div>
+  </div>
+  <section id="detail" class="detail" aria-label="선택한 작업" aria-live="polite">
+    <header><h2></h2><span class="state"></span></header>
+    <p class="detail-assignee" hidden>담당 <strong></strong></p>
+    <div class="stage-update" hidden><h3></h3><p class="summary"></p></div>
+    <details class="attempt-history" hidden>
+      <summary>이전 시도 <span class="attempt-count"></span></summary>
+      <ol></ol>
+    </details>
+    <dl hidden>
+      <div hidden><dt title="선행 작업"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h10m-4-4 4 4-4 4m7-9v10"/></svg><span class="sr-only">선행 작업</span></dt><dd class="upstream"></dd></div>
+      <div hidden><dt title="후속 작업"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5v10m3-5h10m-4-4 4 4-4 4"/></svg><span class="sr-only">후속 작업</span></dt><dd class="downstream"></dd></div>
+    </dl>
+  </section>
+</main>

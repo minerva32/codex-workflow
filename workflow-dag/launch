@@ -1,7 +1,15 @@
 #!/bin/sh
 set -eu
 
-server="${PLUGIN_ROOT:-$(dirname "$0")}/dist/server.mjs"
+dist="${PLUGIN_ROOT:-$(dirname "$0")}/dist"
+if [ "${WORKFLOW_USE_LEGACY:-}" != 1 ] && [ -x "$dist/workflow-mcp" ]; then
+  exec "$dist/workflow-mcp"
+fi
+server="$dist/server.mjs"
+if [ ! -f "$server" ]; then
+  printf '%s\n' 'WorkFlow MCP is missing. Run npm run build before installing the plugin.' >&2
+  exit 1
+fi
 if [ -x /opt/homebrew/bin/node ]; then
   exec /opt/homebrew/bin/node "$server"
 fi

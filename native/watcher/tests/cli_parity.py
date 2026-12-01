@@ -1,0 +1,282 @@
+"""Run the same real CLI, transcript, filesystem, and HTTP checks against both watchers."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+import fcntl
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+from time import perf_counter, sleep
+from typing import BinaryIO, Union
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import UUID
+
+Json = Union[str, int, bool, None, list["Json"], dict[str, "Json"]]
+ROOT = Path(__file__).resolve().parents[3]
+PYTHON = (sys.executable, str(ROOT / "skills/workflow-panel/scripts/workflow.py"))
+PARENT = "55a25285-184c-4031-aa4a-5b0753685459"
+CHILD, RETRY, PEER = (str(UUID(int=n)) for n in (1, 2, 3))
+TURN = "fixture-turn"
+BASE_PLAN = {
+    "title": '검증 <&> "재시도"',
+    "steps": [
+        {"name": "<Alpha>", "status": "pending", "agent": "alpha", "retry_agents": ["retry"]},
+        {"name": "Peer &", "status": "pending", "agent": "peer"},
+        {"name": "Join", "status": "pending", "after": [1, 2, 1], "agent_join": True},
+    ],
+}
+
+
+def encode(value: Json) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode() + b"\n"
+
+
+def event(kind: str, turn: str = TURN, **fields: Json) -> bytes:
+    return encode({
+        "timestamp": "fixture-time",
+        "type": "event_msg",
+        "payload": {"type": kind, "turn_id": turn, **fields},
+    })
+
+
+def activity(kind: str, task: str, child: str, turn: str = TURN) -> bytes:
+    return event("item_completed", turn, item={
+        "type": "SubAgentActivity",
+        "kind": kind,
+        "agent_path": f"/root/{task}",
+        "agent_thread_id": child,
+    })
+
+
+def read_line(stdout: BinaryIO) -> Json:
+    ready, _, _ = select.select([stdout], [], [], 10)
+    assert ready, "Watcher did not emit a JSON response"
+    return json.loads(stdout.readline())
+
+
+def eventually(check: Callable[[], bool]) -> None:
+    deadline = perf_counter() + 5
+    while not check():
+        assert perf_counter() < deadline, "Watcher did not publish the expected state"
+        sleep(0.025)
+
+
+class Nodes(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: list[dict[str, str | None | Json]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        fields = dict(attrs)
+        if tag == "button" and "data-step" in fields:
+            history = json.loads(fields["data-history"] or "[]")
+            self.nodes.append({**fields, "data-history": history})
+
+
+class Fixture:
+    def __init__(self, base: Path, command: tuple[str, ...]) -> None:
+        self.command = command
+        self.env = {**os.environ, "HOME": str(base / "home"),
+                    "CODEX_HOME": str(base / "codex"), "CODEX_THREAD_ID": PARENT}
+        self.env.pop("WORKFLOW_TEMPLATE", None)
+        self.directory = base / "home/.codex/workflow-panels" / PARENT
+        self.transcript = base / "codex/sessions/date" / f"rollout-{PARENT}.jsonl"
+        self.transcript.parent.mkdir(parents=True)
+        self.state_path = self.directory / "workflow-state.json"
+        self.viewer_path = self.directory / "viewer.json"
+
+    def append(self, *lines: bytes) -> None:
+        with self.transcript.open("ab") as output:
+            output.writelines(lines)
+
+    def command_run(self, *args: str, payload: Json, thread: str = PARENT) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [*self.command, *args], env={**self.env, "CODEX_THREAD_ID": thread},
+            input=encode(payload), capture_output=True, timeout=10, check=False,
+        )
+
+    @contextmanager
+    def watch(self, plan: Json) -> Iterator[subprocess.Popen[bytes]]:
+        with subprocess.Popen(
+            [*self.command, "--watch-agents"], env=self.env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+        ) as process:
+            assert process.stdin is not None
+            process.stdin.write(encode(plan))
+            process.stdin.close()
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def viewer_pid(self, watcher_pid: int) -> int:
+        processes = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+        children = [int(pid) for pid, ppid in (line.split() for line in processes.splitlines())
+                    if int(ppid) == watcher_pid]
+        assert len(children) == 1, "Unable to identify the watcher-owned viewer"
+        return children[0]
+
+    def state(self) -> dict:
+        return json.loads(self.state_path.read_text())
+
+    def report(self, child: str, **update: Json) -> None:
+        result = self.command_run("--report-agent", PARENT, payload=update, thread=child)
+        assert result.returncode == 0, result.stderr.decode()
+        assert not result.stdout
+
+    def nickname(self, child: str, name: str) -> None:
+        path = self.transcript.with_name(f"rollout-{child}.jsonl")
+        path.write_bytes(encode({"type": "session_meta", "payload": {"agent_nickname": name}}))
+
+
+def http_check(url: str) -> str:
+    with urlopen(url, timeout=2) as response:
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.headers["Referrer-Policy"] == "no-referrer"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        html = response.read().decode()
+    for request in (Request(url, headers={"Host": "bad.example"}), Request(url + "/other")):
+        try:
+            with urlopen(request, timeout=2):
+                raise AssertionError("An unrelated route or host was accepted")
+        except HTTPError as error:
+            assert error.code == 404
+    return html
+
+
+def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
+    partial = activity("started", "alpha", CHILD)
+    fixture.append(event("task_started"), activity("started", "retry", RETRY), partial[:-5])
+    fixture.nickname(CHILD, "처음 <&>")
+    with ExitStack() as cleanup, fixture.watch(BASE_PLAN) as watcher:
+        assert watcher.stdout is not None
+        ready = read_line(watcher.stdout)
+        assert ready["openPanel"] is True
+        assert ready["path"] == str(fixture.directory / "workflow.html")
+        viewer_pid = fixture.viewer_pid(watcher.pid)
+        cleanup.callback(os.kill, viewer_pid, signal.SIGTERM)
+        viewer = json.loads(fixture.viewer_path.read_text())
+        assert viewer["url"] == ready["url"]
+        assert UUID(viewer["panelKey"]).version == 4
+        assert fixture.state()["steps"][0]["status"] == "pending"
+        assert not select.select([watcher.stdout], [], [], 0.25)[0], "Partial lifecycle was consumed"
+        locked = fixture.command_run(payload=BASE_PLAN)
+        assert locked.returncode != 0
+        assert "재시도" in http_check(ready["url"])
+
+        fixture.append(partial[-5:], activity("started", "retry", RETRY, "different-turn"),
+                       activity("started", "invalid-name", RETRY), activity("completed", "retry", RETRY))
+        assert read_line(watcher.stdout) == {
+            "agent": "/root/alpha", "status": "in_progress", "timestamp": "fixture-time",
+        }
+        assert fixture.state()["steps"][0]["assignee"] == "처음 <&>"
+        fixture.report(CHILD, progress="trace", phase="verifying")
+        eventually(lambda: fixture.state()["steps"][0]["status"] == "verifying")
+        fixture.report(CHILD, result="first failed", outcome="failed")
+        fixture.append(activity("completed", "alpha", CHILD), activity("started", "retry", RETRY))
+        assert read_line(watcher.stdout)["status"] == "failed"
+        assert read_line(watcher.stdout)["agent"] == "/root/retry"
+        fixture.nickname(RETRY, "새 닉네임")
+        eventually(lambda: fixture.state()["steps"][0]["assignee"] == "새 닉네임")
+        attempt = fixture.state()["steps"][0]
+        assert attempt["attempt"] == 2 and attempt["assignee_task"] == "retry"
+        assert attempt["history"] == [{
+            "attempt": 1, "state": "실패", "assignee": "처음 <&>",
+            "assignee_task": "alpha", "summary": "first failed",
+        }]
+        assert "progress" not in attempt and "result" not in attempt
+        fixture.append(activity("failed", "alpha", CHILD), activity("started", "peer", PEER))
+        assert read_line(watcher.stdout)["agent"] == "/root/peer"
+        fixture.report(PEER, progress="last peer progress")
+        fixture.report(RETRY, result="second success")
+        fixture.append(activity("completed", "retry", RETRY))
+        assert read_line(watcher.stdout)["status"] == "completed"
+        assert fixture.state()["steps"][2]["status"] == "pending"
+        fixture.append(activity("interrupted", "peer", PEER))
+        assert read_line(watcher.stdout)["status"] == "cancelled"
+        assert watcher.wait(timeout=5) == 0
+        final = fixture.state()
+        assert [step["status"] for step in final["steps"]] == ["completed", "cancelled", "blocked"]
+        assert final["steps"][1]["result"] == "작업 실행이 중단됐습니다.\n마지막 진행 보고\nlast peer progress"
+
+        html = http_check(ready["url"])
+        parsed = Nodes()
+        parsed.feed(html)
+        assert len(parsed.nodes) == 3
+        assert parsed.nodes[2]["data-after"] == "1 2"
+        assert parsed.nodes[0]["data-history"] == attempt["history"]
+        assert "&lt;Alpha&gt;" in html
+        if rust:
+            concurrent_reports(fixture)
+
+        # A stale URL prepares a new viewer while an existing panel lease keeps the tab open.
+        cleanup.pop_all()
+        os.kill(viewer_pid, signal.SIGTERM)
+        presence = fixture.directory / "panel-presence"
+        presence.mkdir()
+        (presence / "panel").touch()
+        fixture.append(event("task_started", "abort"))
+        next_plan = json.loads(json.dumps(BASE_PLAN))
+        next_plan["steps"][0]["attempt"] = 3
+        with fixture.watch(next_plan) as aborted:
+            assert aborted.stdout is not None
+            restarted = read_line(aborted.stdout)
+            restarted_pid = fixture.viewer_pid(aborted.pid)
+            cleanup.callback(os.kill, restarted_pid, signal.SIGTERM)
+            assert restarted["openPanel"] is False
+            assert restarted["url"] != viewer["url"]
+            assert json.loads(fixture.viewer_path.read_text())["panelKey"] == viewer["panelKey"]
+            fixture.append(event("turn_aborted", "abort"))
+            assert aborted.wait(timeout=5) != 0
+        blocked = fixture.state()
+        assert [step["status"] for step in blocked["steps"]] == ["blocked", "blocked", "blocked"]
+        assert [item["summary"] for item in blocked["steps"][0]["history"]] == [
+            "first failed", "second success",
+        ]
+        return final, parsed.nodes, blocked
+
+
+def concurrent_reports(fixture: Fixture) -> None:
+    child = str(UUID(int=99))
+    path = fixture.directory / "agent-reports" / f"{child}.json"
+    with path.with_suffix(".lock").open("a") as lock, ThreadPoolExecutor(2) as writers:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        progress = writers.submit(fixture.report, child, progress="parallel", phase="verifying")
+        result = writers.submit(fixture.report, child, result="confirmed", outcome="completed")
+        sleep(0.1)
+        assert not progress.done() and not result.done()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        progress.result(timeout=5)
+        result.result(timeout=5)
+    assert json.loads(path.read_text()) == {
+        "progress": "parallel", "phase": "verifying", "result": "confirmed", "outcome": "completed",
+    }
+
+
+def main(argv: Sequence[str]) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    options = parser.parse_args(argv)
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        python = exercise(Fixture(base / "python", PYTHON), rust=False)
+        rust = exercise(Fixture(base / "rust", (str(options.binary.resolve()),)), rust=True)
+        assert rust == python, "Python and Rust emitted different snapshots or node data"
+    print("Python/Rust lifecycle, snapshot, report, and HTTP parity passed")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

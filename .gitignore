@@ -1,4 +1,5 @@
 node_modules/
 workflow-dag/dist/
+native/target/
 __pycache__/
 .DS_Store

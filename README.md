@@ -9,7 +9,7 @@ WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live 
 
 ## Install on macOS
 
-You need Codex Desktop with local MCP Apps, its `codex` CLI, Python 3.9 or newer, and Node.js 22 or newer.
+You need Codex Desktop with local MCP Apps and its `codex` CLI. Building from source requires the stable Rust toolchain with Cargo and Node.js 22 or newer with npm.
 
 ```sh
 git clone https://github.com/minerva32/codex-workflow.git
@@ -18,6 +18,7 @@ npm ci
 npm run build
 mkdir -p "$HOME/.codex/skills"
 cp -R skills/workflow-panel "$HOME/.codex/skills/"
+install -m 755 workflow-dag/dist/workflow "$HOME/.codex/skills/workflow-panel/scripts/workflow-native"
 codex plugin marketplace add "$PWD"
 codex plugin add workflow-dag@local-workflow
 ```
@@ -27,6 +28,10 @@ Start a new chat after installing. Ask Codex to use the `workflow-panel` skill o
 > Apply the workflow-panel skill before parallel subagent work. Prepare the pending worker nodes, start the watcher, and open the WorkFlow tab before spawning the first worker. Use the same task names in the plan and agent calls.
 
 For LazyCodex `/ulw` runs, ask Codex to map WorkFlow to the plan's stages and use the reporting commands described in the [skill](skills/workflow-panel/SKILL.md).
+
+`npm run build` builds the native `workflow` and `workflow-mcp` executables for the current machine and places them in `workflow-dag/dist/` with the browser's `panel.js`. The skill launcher finds `workflow-native` next to `workflow.html`. The plugin launcher finds `workflow-mcp` next to `panel.js`. The installed native components run without Node.js or Python.
+
+For an installation without the native executables, run `npm run build:legacy` and copy the skill folder as shown above. The plugin launcher uses the bundled `server.mjs` with Node.js 22 or newer when `workflow-mcp` is absent. Set `WORKFLOW_USE_LEGACY=1` in the MCP server's environment to select that bundle when both builds are present. Without `workflow-native`, the skill launcher uses `workflow.py` with Python 3.9 or newer. Existing commands that invoke `workflow.py` directly continue to work.
 
 ## Local data
 

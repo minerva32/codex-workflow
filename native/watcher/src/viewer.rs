@@ -1,0 +1,183 @@
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use tiny_http::{Header, Method, Response, Server};
+use uuid::Uuid;
+
+use crate::store::{read_json_if_present, write_json};
+use crate::write_stdout;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Viewer {
+    #[serde(default)]
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel_key: Option<String>,
+}
+
+pub(crate) fn open(directory: &Path, html: &Path) -> Result<String> {
+    let state_path = directory.join("viewer.json");
+    let mut viewer = read_json_if_present::<Viewer>(&state_path)?.unwrap_or_default();
+    let key = viewer.panel_key.take().filter(|key| !key.is_empty());
+    let reachable = is_reachable(&viewer.url);
+    if !reachable {
+        viewer = start(html)?;
+    }
+
+    if !reachable || key.is_none() {
+        viewer.panel_key = Some(key.unwrap_or_else(|| Uuid::new_v4().to_string()));
+        write_json(&state_path, &viewer)?;
+    }
+    Ok(viewer.url)
+}
+
+fn start(html: &Path) -> Result<Viewer> {
+    let mut child = Command::new(env::current_exe()?)
+        .arg("--detach")
+        .arg("--serve")
+        .arg(html)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut line = String::new();
+    let pipe = child
+        .stdout
+        .take()
+        .context("Missing viewer response pipe")?;
+    let read = BufReader::new(pipe).read_line(&mut line);
+    if matches!(read, Ok(0)) {
+        let status = child.wait()?;
+        anyhow::bail!("Loopback viewer could not start ({status}).");
+    }
+    read?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn is_reachable(url: &str) -> bool {
+    let Some((port, route)) = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|url| url.split_once('/'))
+    else {
+        return false;
+    };
+    let Some(token) = route.strip_suffix("/workflow") else {
+        return false;
+    };
+    if token.len() != 27
+        || !token.bytes().all(|character| {
+            character.is_ascii_alphanumeric() || character == b'_' || character == b'-'
+        })
+    {
+        return false;
+    }
+    let Ok(port) = port.parse::<u16>() else {
+        return false;
+    };
+    let timeout = Duration::from_secs(1);
+    let connect = || -> std::io::Result<bool> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        write!(stream, "GET /{route} HTTP/1.0\r\nHost: {address}\r\n\r\n")?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        Ok(line.split_ascii_whitespace().nth(1) == Some("200"))
+    };
+    matches!(connect(), Ok(true))
+}
+
+pub(crate) fn panel_is_open(directory: &Path) -> Result<bool> {
+    let leases = match fs::read_dir(directory.join("panel-presence")) {
+        Ok(leases) => leases,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let deadline = SystemTime::now() - Duration::from_secs(90);
+    for lease in leases {
+        let path = lease?.path();
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.modified()? >= deadline => return Ok(true),
+            Ok(_) => {
+                if let Err(error) = fs::remove_file(path)
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    return Err(error.into());
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn serve(path: &Path) -> Result<()> {
+    let mut token = [0; 20];
+    getrandom::fill(&mut token).map_err(|error| anyhow!("Generating viewer token: {error}"))?;
+    let route = format!("/{}/workflow", URL_SAFE_NO_PAD.encode(token));
+    let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(anyhow::Error::msg)?;
+    let address = server
+        .server_addr()
+        .to_ip()
+        .context("Missing loopback address")?;
+    let host = address.to_string();
+    let url = format!("http://{host}{route}");
+    write_stdout(&Viewer {
+        url,
+        panel_key: None,
+    })?;
+
+    let headers = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    .map(|(name, value)| Header::from_bytes(name, value));
+    ensure!(
+        headers.iter().all(Result::is_ok),
+        "Invalid loopback response header."
+    );
+    while let Some(request) = server.recv_timeout(Duration::from_secs(900))? {
+        let request_host = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Host"));
+        let response = if request.method() == &Method::Get
+            && request.url() == route
+            && request_host.is_some_and(|header| header.value.as_str() == host)
+        {
+            match fs::read(path) {
+                Ok(data) => headers
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .fold(Response::from_data(data), Response::with_header),
+                Err(_) => Response::from_data(Vec::new()).with_status_code(500),
+            }
+        } else {
+            Response::from_data(Vec::new()).with_status_code(404)
+        };
+        match request.respond(response) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => eprintln!("Loopback viewer response failed: {error}"),
+        }
+    }
+    Ok(())
+}

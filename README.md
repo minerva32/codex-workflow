@@ -7,15 +7,40 @@ WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live 
 - Follow the active wave with the crosshair or drag the graph background to look around. The panel follows the Codex theme.
 - Keep one WorkFlow tab open across follow-ups in the same chat. The graph updates as new stages are prepared.
 
+[Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/minerva32/codex-workflow/releases)
+
 ## Install on macOS
 
-You need Codex Desktop with local MCP Apps and its `codex` CLI. Building from source requires the stable Rust toolchain with Cargo and Node.js 22 or newer with npm.
+You need Codex Desktop with local MCP Apps and its `codex` CLI.
+
+### Prebuilt package for Apple Silicon
+
+Download the `macos-arm64.tar.gz` package and `SHA256SUMS` from the [latest release](https://github.com/minerva32/codex-workflow/releases/latest). Keep the extracted folder in a stable location because Codex uses it as the local marketplace source.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+tar -xzf codex-workflow-v1.2.0-macos-arm64.tar.gz
+cd codex-workflow-v1.2.0
+```
+
+Use the filenames from the release you download, then continue to **Register WorkFlow** below.
+
+### Build from source
+
+Building from source requires the stable Rust toolchain with Cargo and Node.js 22 or newer with npm.
 
 ```sh
 git clone https://github.com/minerva32/codex-workflow.git
 cd codex-workflow
 npm ci
 npm run build
+```
+
+### Register WorkFlow
+
+From the extracted package or the source checkout, run:
+
+```sh
 mkdir -p "$HOME/.codex/skills"
 cp -R skills/workflow-panel "$HOME/.codex/skills/"
 install -m 755 workflow-dag/dist/workflow "$HOME/.codex/skills/workflow-panel/scripts/workflow-native"

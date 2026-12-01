@@ -1,0 +1,24 @@
+# Changelog
+
+## [1.2.0] · 2026-12-01
+
+- Run the event watcher and MCP server as native Rust executables. Keep the Python and Node.js launch paths available in source builds.
+- Speed up watcher startup, lower the MCP server's memory use, and skip graph layout work for progress-only updates. [Performance measurements](docs/performance/README.md)
+- Give the graph more vertical room and draw long connections with rounded bends. Pending nodes appear without incoming arrows. When work starts, the arrow travels from its predecessor with a dashed trail. Completed connections become solid.
+- Smoothly scroll the graph when automatic focus moves to a node outside the viewport. Keep the same scale across all waves when zooming out to show parallel work.
+
+## [1.1.1] · 2026-11-30
+
+- Reuse the WorkFlow tab across turns in the same chat, including after a viewer URL change.
+- Track panel presence so closing the tab allows the next workflow to reopen it. Keep snapshots isolated by chat.
+- Show the actual task name on the node and the worker nickname in the details when available.
+
+## [1.1.0] · 2026-11-30
+
+- Publish the initial Codex Desktop MCP App, local marketplace, and WorkFlow skill.
+- Show a horizontal live graph with waves, subagent lifecycle updates, stage details, and retry history.
+- Follow active work automatically and support manual panning, an animation pause control, and the Codex theme.
+
+[1.2.0]: https://github.com/minerva32/codex-workflow/releases/tag/v1.2.0
+[1.1.1]: https://github.com/minerva32/codex-workflow/tree/62383b25b33c98890b6a7f6219e2337b766aebdf
+[1.1.0]: https://github.com/minerva32/codex-workflow/tree/dc568a28f0d1b739a5f230e0a7793878a8cd9e26

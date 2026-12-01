@@ -87,7 +87,7 @@ fn initialize(args: &Value) -> Result<Value, Value> {
     Ok(json!({
         "protocolVersion": version,
         "capabilities": {"resources": {"listChanged": true}, "tools": {"listChanged": true}},
-        "serverInfo": {"name": "workflow_dag", "version": "1.1.1"},
+        "serverInfo": {"name": "workflow_dag", "version": env!("CARGO_PKG_VERSION")},
     }))
 }
 

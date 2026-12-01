@@ -1,6 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "WorkFlow", version: "1.1.1" }, {}, { autoResize: false });
+const app = new App({ name: "WorkFlow", version: "1.2.0" }, {}, { autoResize: false });
 let activeRun;
 
 function applyTheme(context) {

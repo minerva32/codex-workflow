@@ -44,7 +44,7 @@
     .follow-toggle[aria-pressed="false"] .follow-dot { display: none; }
     .icon { display: block; width: 1.125rem; height: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
     .motion-toggle[aria-pressed="false"] .resume-icon, .motion-toggle[aria-pressed="true"] .pause-icon { display: none; }
-    .viewport { container-type: inline-size; margin-top: .8rem; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
+    .viewport { container-type: inline-size; margin-top: .8rem; max-block-size: max(10rem, calc(100dvh - 10.5rem)); overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
     .viewport.can-pan .graph { cursor: grab; }
     .viewport.is-panning, .viewport.is-panning :is(.graph, .node) { cursor: grabbing; user-select: none; }
     .graph {
@@ -60,13 +60,13 @@
       grid-template-columns: repeat(var(--waves), minmax(var(--wave-width), 1fr));
       gap: var(--wave-gap);
       min-inline-size: max(100%, calc(var(--waves) * var(--wave-width) + (var(--waves) - 1) * var(--wave-gap) + var(--graph-start) + var(--graph-end)));
-      padding: .7rem var(--graph-end) 1.15rem var(--graph-start);
+      padding: 1rem var(--graph-end) 1.8rem var(--graph-start);
     }
     @container (max-width: 40rem) { .graph { --visible-waves: 2; } }
     .lane { display: flex; flex-direction: column; gap: .55rem; min-width: 0; padding: .45rem; border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: var(--radius); background: color-mix(in srgb, var(--card) 24%, transparent); }
     .lane h2 { color: var(--muted); font-size: .68rem; line-height: 1.4; font-weight: 600; white-space: nowrap; }
     .lane:has(.in_progress, .verifying) h2 { color: var(--accent); }
-    .lane ul { display: flex; flex: 1; flex-direction: column; justify-content: center; gap: .6rem; list-style: none; margin: 0; padding: 0; }
+    .lane ul { display: flex; flex: 1; flex-direction: column; justify-content: center; gap: .8rem; list-style: none; margin: 0; padding: 0; }
     .node {
       position: relative;
       z-index: 2;
@@ -92,6 +92,7 @@
     .node-name { font-size: .88rem; line-height: 1.35; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
     .node:hover { border-color: var(--edge); }
     .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .node:is(.in_progress, .verifying) { border-color: var(--accent); background: color-mix(in srgb, var(--selection) 48%, var(--card)); }
     .node[aria-pressed="true"] { border-color: var(--accent); background: var(--selection); }
     .state { color: var(--muted); font-size: .73rem; font-weight: 600; }
     .node-meta { display: flex; align-items: baseline; gap: .45rem; min-width: 0; width: 100%; }
@@ -106,11 +107,14 @@
     .edge { fill: none; stroke: var(--edge); stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; transition: stroke 180ms; }
     .edge.connected, .edge.running { stroke: var(--accent); }
     .edge.completed { stroke: var(--success); }
+    .edge.waiting { display: none; }
     .edge .route { visibility: hidden; }
     .edge .settled-line { display: none; stroke-width: 1.1; }
     .edge.completed .settled-line { display: block; }
     .edge.lead:not(.running, .completed) { visibility: hidden; }
-    .edge .flow { display: none; stroke-width: 1.3; transform-origin: 0 0; transform-box: view-box; }
+    .edge :is(.tip, .flow) { offset-path: var(--route); transform-origin: 0 0; transform-box: view-box; }
+    .edge .tip { offset-distance: 100%; }
+    .edge .flow { display: none; stroke-width: 1.3; }
     .edge.running .flow { display: block; }
     .detail { margin-top: .7rem; padding: .8rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
     .detail h2 { font-size: .98rem; overflow-wrap: anywhere; }
@@ -148,18 +152,31 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];
   const nodeName = node => node.querySelector('.node-name').textContent;
   const isActive = node => node?.matches?.('.in_progress, .verifying');
-  const graphObserver = new ResizeObserver(drawEdges);
+  const isSettled = node => node.matches('.completed, .failed, .blocked, .cancelled');
+  const graphObserver = new ResizeObserver(scheduleEdges);
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let main = document.querySelector('main');
   let snapshot = main.outerHTML;
+  let lastHtml;
   let graph;
   let nodes;
   let selected;
   let edges = new Map();
+  let edgeFrame;
   let motionPaused = false;
   let following = true;
   let pan;
   const motionEnabled = () => !reduceMotion.matches && !motionPaused;
+
+  function setText(element, text) {
+    if (element.textContent === text) return false;
+    element.textContent = text;
+    return true;
+  }
+
+  function setAttribute(element, name, value) {
+    if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+  }
 
   function indexNodes(container) {
     return new Map([...container.querySelectorAll('.node')].map(node => [node.dataset.step, node]));
@@ -191,21 +208,30 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
 
   function selectNode(node) {
     const changedStep = selected?.dataset.step !== node.dataset.step;
-    selected?.setAttribute('aria-pressed', 'false');
-    selected = node;
-    selected.setAttribute('aria-pressed', 'true');
+    if (selected !== node) {
+      selected?.setAttribute('aria-pressed', 'false');
+      selected = node;
+      selected.setAttribute('aria-pressed', 'true');
+      for (const edge of edges.values()) {
+        edge.classList.toggle('connected', edge.dataset.from === selected.dataset.step || edge.dataset.to === selected.dataset.step);
+      }
+    }
+    updateInspector(changedStep);
+  }
+
+  function updateInspector(changedStep = false) {
     const detail = main.querySelector('#detail');
-    detail.className = 'detail ' + selected.classList[1];
+    setAttribute(detail, 'class', 'detail ' + selected.classList[1]);
     const before = dependencies(selected).map(id => nodes.get(id));
     const after = [...nodes.values()].filter(candidate => dependencies(candidate).includes(selected.dataset.step));
-    detail.querySelector('h2').textContent = nodeName(selected);
-    detail.querySelector('.state').textContent = selected.querySelector('.state').textContent;
+    setText(detail.querySelector('h2'), nodeName(selected));
+    setText(detail.querySelector('.state'), selected.querySelector('.state').textContent);
     const worker = selected.querySelector('.node-assignee');
     const assignee = worker?.title || worker?.textContent || '';
     const assigneeDetail = detail.querySelector('.detail-assignee');
     if (assigneeDetail) {
-      assigneeDetail.querySelector('strong').textContent = assignee;
-      assigneeDetail.hidden = !assignee;
+      setText(assigneeDetail.querySelector('strong'), assignee);
+      if (assigneeDetail.hidden !== !assignee) assigneeDetail.hidden = !assignee;
     }
     const update = detail.querySelector('.stage-update');
     const status = selected.classList[1];
@@ -215,10 +241,11 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     const text = message || description;
     const label = finished ? { completed: '결과', failed: '실패 원인', blocked: '막힌 이유', cancelled: '중단 사유' }[status]
       : status === 'pending' ? '예정 작업' : '최근 진행';
-    update.querySelector('h3').textContent = label;
-    update.querySelector('.summary').textContent = text || (status === 'completed' ? '기록된 결과가 없습니다.' : '');
-    update.hidden = !text && status !== 'completed';
-    update.dataset.kind = message ? (finished ? 'result' : 'progress') : '';
+    setText(update.querySelector('h3'), label);
+    setText(update.querySelector('.summary'), text || (status === 'completed' ? '기록된 결과가 없습니다.' : ''));
+    const updateHidden = !text && status !== 'completed';
+    if (update.hidden !== updateHidden) update.hidden = updateHidden;
+    setAttribute(update, 'data-kind', message ? (finished ? 'result' : 'progress') : '');
     const history = detail.querySelector('.attempt-history');
     if (history) {
       if (changedStep) history.open = false;
@@ -243,14 +270,13 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
         }));
       }
     }
-    detail.querySelector('dl').hidden = !before.length && !after.length;
+    const relations = detail.querySelector('dl');
+    const relationsHidden = !before.length && !after.length;
+    if (relations.hidden !== relationsHidden) relations.hidden = relationsHidden;
     for (const [direction, related] of [['.upstream', before], ['.downstream', after]]) {
       const row = detail.querySelector(direction);
-      row.textContent = related.map(nodeName).join(' · ');
-      row.parentElement.hidden = !related.length;
-    }
-    for (const edge of edges.values()) {
-      edge.classList.toggle('connected', edge.dataset.from === selected.dataset.step || edge.dataset.to === selected.dataset.step);
+      setText(row, related.map(nodeName).join(' · '));
+      if (row.parentElement.hidden !== !related.length) row.parentElement.hidden = !related.length;
     }
   }
 
@@ -265,60 +291,74 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       path.classList.add(part);
       edge.append(path);
     }
+    edge.querySelector('.tip').setAttribute('d', 'M -4.5 -3.5 L 0 0 L -4.5 3.5');
     edges.set(key, edge);
     svg.append(edge);
     return edge;
   }
 
-  function positionDashes(edge, connector) {
+  function positionDashes(edge, connector, entering) {
     const route = edge.firstElementChild;
     const running = edge.classList.contains('running');
     const flow = edge.querySelector('.flow');
-    if (route.getAttribute('d') === connector && running === Boolean(flow)) return;
-    route.setAttribute('d', connector);
+    if (route.getAttribute('d') !== connector) {
+      route.setAttribute('d', connector);
+      edge.querySelector('.settled-line').setAttribute('d', connector);
+      edge.style.setProperty('--route', `path("${connector}")`);
+    }
+    if (!entering && running === Boolean(flow)) return;
     edge.querySelectorAll('.flow').forEach(dash => dash.remove());
+    const tip = edge.querySelector('.tip');
+    tip.getAnimations().forEach(animation => animation.cancel());
     if (!running) return;
     const length = route.getTotalLength();
-    const duration = Math.max(560, length * 20);
+    const duration = Math.max(520, Math.min(1300, length * 12));
     const count = Math.max(3, Math.min(9, Math.round(length / 13)));
-    const samples = Math.max(16, Math.min(72, Math.ceil(length / 2)));
-    const keyframes = Array.from({length: samples + 1}, (_, index) => {
-      const offset = index / samples;
-      const distance = length * offset;
-      const point = route.getPointAtLength(distance);
-      const behind = route.getPointAtLength(Math.max(0, distance - .4));
-      const ahead = route.getPointAtLength(Math.min(length, distance + .4));
-      const angle = Math.atan2(ahead.y - behind.y, ahead.x - behind.x) * 180 / Math.PI;
-      return {
-        offset,
-        transform: `translate(${point.x}px, ${point.y}px) rotate(${angle}deg)`,
-        opacity: .92 * Math.min(1, offset / .12, (1 - offset) / .34),
-      };
-    });
+    const launching = entering && motionEnabled();
+    if (launching) tip.animate({offsetDistance: ['0%', '100%']}, {duration});
+    const keyframes = [
+      {offset: 0, offsetDistance: '0%', opacity: 0},
+      {offset: .12, offsetDistance: '12%', opacity: .92},
+      {offset: .66, offsetDistance: '66%', opacity: .92},
+      {offset: 1, offsetDistance: '100%', opacity: 0},
+    ];
     for (let i = 0; i < count; i++) {
       const dash = document.createElementNS(svgNamespace, 'path');
       dash.classList.add('flow');
       dash.setAttribute('d', `M-3 0h${length < 22 ? 3 : 4}`);
       const offset = (i + .55) / count;
-      dash.style.transform = keyframes[Math.round(samples * offset)].transform;
+      dash.style.offsetDistance = `${offset * 100}%`;
       dash.style.opacity = '.83';
       edge.append(dash);
       if (reduceMotion.matches) continue;
-      const animation = dash.animate(keyframes, {duration, iterations: Infinity, delay: -duration * offset});
+      const animation = dash.animate(keyframes, {
+        duration, iterations: Infinity, delay: duration * offset * (launching ? 1 : -1), fill: 'backwards',
+      });
       if (motionPaused) animation.pause();
     }
   }
 
-  function drawEdge(sourceId, id, node, connector, x2, y2) {
-    const edge = edgeFor(graph.querySelector('.edges'), sourceId, id);
+  function drawEdge(svg, sourceId, id, node, connector) {
+    const edge = edgeFor(svg, sourceId, id);
     const source = nodes.get(sourceId);
+    const running = isActive(node);
+    const entering = running && edge.dataset.attempt !== undefined
+      && (!edge.classList.contains('running') || edge.dataset.attempt !== node.dataset.attempt);
+    if (edge.dataset.attempt !== node.dataset.attempt) edge.dataset.attempt = node.dataset.attempt;
     edge.classList.toggle('lead', !source);
+    edge.classList.toggle('waiting', node.classList.contains('pending'));
     edge.classList.toggle('connected', selected === node || selected === source);
-    edge.classList.toggle('running', isActive(node));
+    edge.classList.toggle('running', running);
     edge.classList.toggle('completed', node.classList.contains('completed') && (!source || source.classList.contains('completed')));
-    positionDashes(edge, connector);
-    edge.querySelector('.settled-line').setAttribute('d', `${connector} H ${x2}`);
-    edge.querySelector('.tip').setAttribute('d', `M ${x2 - 4.5} ${y2 - 3.5} L ${x2} ${y2} L ${x2 - 4.5} ${y2 + 3.5}`);
+    positionDashes(edge, connector, entering);
+  }
+
+  function scheduleEdges() {
+    if (edgeFrame !== undefined) return;
+    edgeFrame = requestAnimationFrame(() => {
+      edgeFrame = undefined;
+      drawEdges();
+    });
   }
 
   function drawEdges() {
@@ -326,33 +366,49 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     viewport.classList.toggle('can-pan', viewport.scrollWidth > viewport.clientWidth);
     const bounds = graph.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
+    const zoom = Number(graph.style.zoom) || 1;
+    const height = bounds.height / zoom;
     const svg = graph.querySelector('.edges');
-    svg.setAttribute('viewBox', `0 0 ${bounds.width} ${bounds.height}`);
-    const rects = new Map([...nodes].map(([id, node]) => [id, node.parentElement.getBoundingClientRect()]));
+    setAttribute(svg, 'viewBox', `0 0 ${bounds.width / zoom} ${height}`);
+    const rects = new Map([...nodes].map(([id, node]) => {
+      const rect = node.parentElement.getBoundingClientRect();
+      return [id, {
+        left: (rect.left - bounds.left) / zoom,
+        right: (rect.right - bounds.left) / zoom,
+        top: (rect.top - bounds.top) / zoom,
+        height: rect.height / zoom,
+      }];
+    }));
 
     for (const [id, node] of nodes) {
       const target = rects.get(id);
       const incoming = dependencies(node);
       if (!incoming.length) {
-        const x2 = target.left - bounds.left - 3;
-        const y2 = target.top - bounds.top + target.height / 2;
+        const x2 = target.left - 3;
+        const y2 = target.top + target.height / 2;
         const stopX = x2 - 6;
-        drawEdge('', id, node, `M ${Math.max(3, stopX - 21)} ${y2} H ${stopX}`, x2, y2);
+        drawEdge(svg, '', id, node, `M ${Math.max(3, stopX - 21)} ${y2} H ${x2}`);
       }
       incoming.forEach((sourceId, index) => {
         const source = rects.get(sourceId);
-        const x1 = source.right - bounds.left;
-        const y1 = source.top - bounds.top + source.height / 2;
-        const x2 = target.left - bounds.left - 3;
-        const y2 = target.top - bounds.top + target.height * (index + 1) / (incoming.length + 1);
+        const x1 = source.right;
+        const y1 = source.top + source.height / 2;
+        const x2 = target.left - 3;
+        const y2 = target.top + target.height * (index + 1) / (incoming.length + 1);
         const stopX = x2 - 7;
         const middle = (x1 + stopX) / 2;
-        const rail = bounds.height - 10;
         const skipWave = Number(node.dataset.wave) - Number(nodes.get(sourceId).dataset.wave) > 1;
+        const rail = height - 10;
+        const radius = Math.min(14, (rail - Math.max(y1, y2)) / 2);
+        const exit = x1 + radius;
+        const entry = stopX - radius;
         const connector = skipWave
-          ? `M ${x1} ${y1} H ${x1 + 8} V ${rail} H ${stopX - 7} V ${y2} H ${stopX}`
+          ? `M ${x1} ${y1} Q ${exit} ${y1} ${exit} ${y1 + radius}
+             V ${rail - radius} Q ${exit} ${rail} ${exit + radius} ${rail}
+             H ${entry - radius} Q ${entry} ${rail} ${entry} ${rail - radius}
+             V ${y2 + radius} Q ${entry} ${y2} ${stopX} ${y2}`
           : `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${stopX} ${y2}`;
-        drawEdge(sourceId, id, node, connector, x2, y2);
+        drawEdge(svg, sourceId, id, node, `${connector.replace(/\s+/g, ' ')} H ${x2}`);
       });
     }
   }
@@ -368,16 +424,51 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     }
   }
 
-  function followActiveWave(preferred) {
+  function followCurrentWork(preferred) {
     const viewport = main.querySelector('.viewport');
-    const active = isActive(preferred) ? preferred : isActive(selected) ? selected : [...nodes.values()].findLast(isActive);
-    if (!following || !active || viewport.contains(document.activeElement)) return;
-    if (selected !== active) selectNode(active);
+    if (!following || viewport.contains(document.activeElement)) return;
+    const ordered = [...nodes.values()];
+    const active = ordered.filter(isActive);
+    const current = isActive(preferred) ? preferred : isActive(selected) ? selected : active.at(-1);
+    const target = current ?? (ordered.every(isSettled) ? ordered.at(-1) : selected);
+    const revealed = active.length ? active : [target];
+
+    function measureNodes() {
+      const rects = revealed.map(node => node.getBoundingClientRect());
+      return {
+        left: Math.min(...rects.map(rect => rect.left)),
+        right: Math.max(...rects.map(rect => rect.right)),
+        top: Math.min(...rects.map(rect => rect.top)),
+        bottom: Math.max(...rects.map(rect => rect.bottom)),
+      };
+    }
+
+    const previousZoom = graph.style.zoom;
+    graph.style.zoom = '';
+    graph.style.inlineSize = '';
+    graph.style.minInlineSize = '';
+    if (active.length > 1) {
+      const bounds = measureNodes();
+      const zoom = Math.min(1, (viewport.clientWidth - 20) / (bounds.right - bounds.left),
+        (viewport.clientHeight - 20) / (bounds.bottom - bounds.top));
+      if (zoom > 0 && zoom < 1) {
+        // Lock the layout width so zoom does not redistribute the spare space between waves.
+        graph.style.inlineSize = `${graph.getBoundingClientRect().width}px`;
+        graph.style.minInlineSize = '0';
+        graph.style.zoom = String(zoom);
+      }
+    }
+    if (graph.style.zoom !== previousZoom) scheduleEdges();
+    if (selected !== target) selectNode(target);
     const frame = viewport.getBoundingClientRect();
-    const lane = active.closest('.lane').getBoundingClientRect();
-    if (lane.left >= frame.left && lane.right <= frame.right) return;
-    viewport.scrollTo({left: viewport.scrollLeft + (lane.left + lane.right - frame.left - frame.right) / 2,
-      behavior: motionEnabled() ? 'smooth' : 'instant'});
+    const bounds = measureNodes();
+    const left = bounds.left < frame.left + 8 || bounds.right > frame.left + viewport.clientWidth - 8
+      ? viewport.scrollLeft + (bounds.left + bounds.right) / 2 - frame.left - viewport.clientWidth / 2 : viewport.scrollLeft;
+    const top = bounds.top < frame.top + 8 || bounds.bottom > frame.top + viewport.clientHeight - 8
+      ? viewport.scrollTop + (bounds.top + bounds.bottom) / 2 - frame.top - viewport.clientHeight / 2 : viewport.scrollTop;
+    if (left !== viewport.scrollLeft || top !== viewport.scrollTop) {
+      viewport.scrollTo({left, top, behavior: motionEnabled() ? 'smooth' : 'instant'});
+    }
   }
 
   function setFollowing(value) {
@@ -401,8 +492,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     button.setAttribute('aria-pressed', String(motionPaused));
     button.title = motionPaused ? '모션 다시 시작' : '모션 일시 정지';
     button.setAttribute('aria-label', button.title);
-    for (const dash of graph.querySelectorAll('.flow')) {
-      for (const animation of dash.getAnimations()) motionPaused ? animation.pause() : animation.play();
+    for (const part of graph.querySelectorAll('.tip, .flow')) {
+      for (const animation of part.getAnimations()) motionPaused ? animation.pause() : animation.play();
     }
   }
 
@@ -412,7 +503,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       && Boolean(main.querySelector('.detail-assignee')) === Boolean(next.querySelector('.detail-assignee'))
       && incoming.size === nodes.size && [...incoming].every(([id, node]) => {
       const current = nodes.get(id);
-      return current && current.dataset.after === node.dataset.after;
+      return current && current.dataset.after === node.dataset.after && current.dataset.wave === node.dataset.wave;
     });
     if (!sameTopology) {
       endPan();
@@ -426,35 +517,59 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       main.querySelector('.viewport').scrollLeft = scrollLeft;
       nodes.get(focusedStep)?.focus({preventScroll: true});
       syncMotionControl();
-      followActiveWave();
+      followCurrentWork();
+      scheduleEdges();
       return;
     }
 
-    for (const selector of ['h1', '.top p', '.top span']) main.querySelector(selector).textContent = next.querySelector(selector).textContent;
-    main.querySelector('progress').value = next.querySelector('progress').value;
+    for (const selector of ['h1', '.top p', '.top span']) setText(main.querySelector(selector), next.querySelector(selector).textContent);
+    const progress = main.querySelector('progress');
+    const nextProgress = next.querySelector('progress');
+    if (progress.value !== nextProgress.value) progress.value = nextProgress.value;
     let statusesChanged = false;
+    let attemptsChanged = false;
+    let inspectorChanged = false;
     let restarted;
     for (const [id, node] of nodes) {
       const update = incoming.get(id);
       const stateChanged = node.className !== update.className;
       const attemptChanged = node.dataset.attempt !== update.dataset.attempt;
       if (isActive(update) && (attemptChanged || (stateChanged && !isActive(node) && (Number(update.dataset.attempt) > 1 || !node.classList.contains('pending'))))) restarted = node;
-      node.className = update.className;
-      statusesChanged ||= stateChanged || attemptChanged;
-      for (const field of ['detail', 'progress', 'result', 'history']) node.dataset[field] = update.dataset[field] ?? '';
-      if (update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
-      for (const selector of ['.node-name', '.state']) node.querySelector(selector).textContent = update.querySelector(selector).textContent;
+      if (stateChanged) node.className = update.className;
+      statusesChanged ||= stateChanged;
+      attemptsChanged ||= attemptChanged;
+      let detailChanged = stateChanged;
+      for (const field of ['detail', 'progress', 'result', 'history']) {
+        const value = update.dataset[field] ?? '';
+        if ((node.dataset[field] ?? '') === value) continue;
+        node.dataset[field] = value;
+        detailChanged = true;
+      }
+      if (attemptChanged && update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
+      const nameChanged = setText(node.querySelector('.node-name'), nodeName(update));
+      const stateTextChanged = setText(node.querySelector('.state'), update.querySelector('.state').textContent);
       const assignee = node.querySelector('.node-assignee');
-      if (assignee) assignee.replaceWith(update.querySelector('.node-assignee'));
+      const nextAssignee = update.querySelector('.node-assignee');
+      if (assignee && nextAssignee) {
+        const workerChanged = setText(assignee, nextAssignee.textContent);
+        const titleChanged = assignee.title !== nextAssignee.title;
+        if (titleChanged) assignee.title = nextAssignee.title;
+        detailChanged ||= workerChanged || titleChanged;
+      } else if (assignee || nextAssignee) {
+        node.querySelector('.node-meta, .state').replaceWith(update.querySelector('.node-meta, .state'));
+        detailChanged = true;
+      }
       const description = node.parentElement.querySelector('.sr-only');
-      if (description) description.textContent = update.parentElement.querySelector('.sr-only').textContent;
+      const nextDescription = update.parentElement.querySelector('.sr-only');
+      if (description && nextDescription) setText(description, nextDescription.textContent);
+      inspectorChanged ||= nameChanged || (node === selected && (detailChanged || stateTextChanged));
       if (stateChanged && motionEnabled()) {
         node.animate([{boxShadow: '0 0 0 2px var(--accent)'}, {boxShadow: '0 0 0 0px transparent'}], {duration: 360, easing: 'ease-out'});
       }
     }
-    selectNode(selected);
-    drawEdges();
-    if (statusesChanged) followActiveWave(restarted);
+    if (inspectorChanged) updateInspector();
+    if (statusesChanged || attemptsChanged) followCurrentWork(restarted);
+    if (statusesChanged || attemptsChanged) scheduleEdges();
   }
 
   document.addEventListener('pointerdown', event => {
@@ -489,12 +604,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
   document.addEventListener('click', event => {
     const button = event.target.closest('.node');
     if (button || event.target.closest('.attempt-history summary')) setFollowing(false);
-    if (button && button !== selected) {
-      selectNode(button);
-      if (motionEnabled()) {
-        main.querySelector('#detail').animate([{opacity: .55, transform: 'translateY(3px)'}, {opacity: 1, transform: 'none'}], {duration: 190, easing: 'ease-out'});
-      }
-    }
+    if (button && button !== selected) selectNode(button);
     if (event.target.closest('.motion-toggle')) {
       motionPaused = !motionPaused;
       syncMotionControl();
@@ -504,26 +614,26 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       setFollowing(!following);
       if (following) {
         followControl.focus({preventScroll: true});
-        followActiveWave([...nodes.values()].findLast(isActive));
+        followCurrentWork([...nodes.values()].findLast(isActive));
       }
     }
   });
 
   document.addEventListener('focusout', event => {
     const viewport = main.querySelector('.viewport');
-    if (viewport.contains(event.target) && !viewport.contains(event.relatedTarget)) requestAnimationFrame(followActiveWave);
+    if (viewport.contains(event.target) && !viewport.contains(event.relatedTarget)) requestAnimationFrame(followCurrentWork);
   });
 
   mount();
   setFollowing(following);
+  followCurrentWork();
   drawEdges();
   revealNodes();
-  followActiveWave();
-  window.addEventListener('resize', followActiveWave);
+  window.addEventListener('resize', followCurrentWork);
   reduceMotion.addEventListener('change', () => {
     if (reduceMotion.matches) for (const animation of document.getAnimations()) animation.cancel();
     graph.querySelectorAll('.flow').forEach(dash => dash.remove());
-    drawEdges();
+    scheduleEdges();
   });
 
   if (readSnapshot) {
@@ -532,12 +642,16 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       try {
         if (continuous || !document.hidden) {
           const html = await readSnapshot();
-          if (html) {
+          if (html && html !== lastHtml) {
             const page = new DOMParser().parseFromString(html, 'text/html');
             const next = page.querySelector('main');
-            if (next && next.outerHTML !== snapshot) {
-              snapshot = next.outerHTML;
-              updateGraph(next);
+            if (next) {
+              const markup = next.outerHTML;
+              if (markup !== snapshot) {
+                updateGraph(next);
+                snapshot = markup;
+              }
+              lastHtml = html;
             }
           }
         }

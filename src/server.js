@@ -11,7 +11,7 @@ import { z } from "zod";
 
 const home = join(homedir(), ".codex");
 const uiUri = "ui://workflow-dag/panel.html";
-const server = new McpServer({ name: "workflow_dag", version: "1.1.1" });
+const server = new McpServer({ name: "workflow_dag", version: "1.2.0" });
 const watchedRun = z.object({
   threadId: z.uuid(),
   viewerUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/[A-Za-z0-9_-]{27}\/workflow$/),

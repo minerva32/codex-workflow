@@ -1,0 +1,447 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Seek};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::SystemTime;
+
+use crate::panels::fingerprint;
+use chrono::DateTime;
+use regex::{Captures, Regex};
+use serde::Deserialize;
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = SystemTime;
+
+pub(crate) struct Turns {
+    sessions: PathBuf,
+    cursors: RefCell<HashMap<String, Cursor>>,
+}
+
+impl Turns {
+    pub(crate) fn new(sessions: PathBuf) -> Self {
+        Self {
+            sessions,
+            cursors: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn render(
+        &self,
+        thread: &str,
+        snapshot_time: SystemTime,
+        main: &str,
+    ) -> Option<String> {
+        self.transcript_path(thread)?;
+        let mut cursors = self.cursors.borrow_mut();
+        let cursor = cursors.get_mut(thread)?;
+        if let Err(error) = cursor.refresh() {
+            if error.kind() == io::ErrorKind::NotFound {
+                cursors.remove(thread);
+            }
+            return None;
+        }
+        let turn = cursor.turn.as_ref()?;
+        let revision = main
+            .strip_prefix("<main>\n  <!-- WorkFlow plan: ")
+            .and_then(|tail| tail.split_once(" -->"))
+            .and_then(|(stamp, _)| stamp.parse::<u64>().ok())
+            .and_then(|nanos| {
+                SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(nanos))
+            })
+            .unwrap_or(snapshot_time);
+        if turn.started > revision {
+            return Some(turn.markup());
+        }
+        if turn.state != State::Running {
+            return settle_authored(main, turn.state);
+        }
+        if turn.state == State::Running && turn.steered_at.is_some_and(|when| when > revision) {
+            return Some(main.replacen(
+                "</span></header>",
+                " · 추가 요청 검토 중</span></header>",
+                1,
+            ));
+        }
+        None
+    }
+
+    pub(crate) fn transcript_path(&self, thread: &str) -> Option<PathBuf> {
+        let mut cursors = self.cursors.borrow_mut();
+        if let Some(cursor) = cursors.get(thread) {
+            return Some(cursor.path.clone());
+        }
+        let path = locate(&self.sessions, &format!("-{thread}.jsonl"), 3)?;
+        cursors.insert(
+            thread.to_owned(),
+            Cursor {
+                path: path.clone(),
+                offset: 0,
+                identity: None,
+                turn: None,
+            },
+        );
+        Some(path)
+    }
+}
+
+fn locate(directory: &Path, suffix: &str, depth: u8) -> Option<PathBuf> {
+    for entry in fs::read_dir(directory).ok()?.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(suffix))
+        {
+            return Some(entry.path());
+        }
+        if kind.is_dir()
+            && depth > 0
+            && let Some(path) = locate(&entry.path(), suffix, depth - 1)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+struct Cursor {
+    path: PathBuf,
+    offset: u64,
+    identity: Option<FileIdentity>,
+    turn: Option<Turn>,
+}
+
+impl Cursor {
+    fn refresh(&mut self) -> io::Result<()> {
+        let mut file = File::open(&self.path)?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let identity = Some((metadata.dev(), metadata.ino()));
+        #[cfg(not(unix))]
+        let identity = metadata.created().ok();
+        let length = metadata.len();
+        if identity != self.identity || length < self.offset {
+            self.identity = identity;
+            self.offset = 0;
+            self.turn = None;
+        }
+        if length == self.offset {
+            return Ok(());
+        }
+        file.seek(io::SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = reader.read_until(b'\n', &mut line)?;
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            self.offset += bytes as u64;
+            if let Ok(record) = serde_json::from_slice::<Record<'_>>(&line)
+                && record.kind == "event_msg"
+                && let Some(event) = record.payload
+            {
+                self.apply(record.timestamp, event);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, timestamp: Option<&str>, event: TurnEvent<'_>) {
+        let Some(id) = event.turn_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        match event.kind {
+            "task_started" => {
+                let Some(started) =
+                    timestamp.and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                else {
+                    return;
+                };
+                self.turn = Some(Turn {
+                    id: id.to_owned(),
+                    started: started.into(),
+                    state: State::Running,
+                    last_request: None,
+                    steered_at: None,
+                    work_label: None,
+                });
+            }
+            "task_complete" | "turn_aborted" => {
+                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
+                    turn.state = if event.kind == "task_complete" {
+                        State::Completed
+                    } else {
+                        State::Cancelled
+                    };
+                }
+            }
+            "item_completed" => {
+                if let Some(turn) = self
+                    .turn
+                    .as_mut()
+                    .filter(|turn| turn.id == id && turn.state == State::Running)
+                    && let Some(item) = event.item
+                {
+                    turn.observe(item, timestamp);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Record<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    timestamp: Option<&'a str>,
+    #[serde(borrow)]
+    payload: Option<TurnEvent<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TurnEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    turn_id: Option<&'a str>,
+    #[serde(borrow)]
+    item: Option<Item<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Item<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    tool: Option<&'a str>,
+    server: Option<&'a str>,
+    status: Option<&'a str>,
+    client_id: Option<&'a str>,
+    id: Option<&'a str>,
+    arguments: Option<serde_json::Value>,
+}
+
+struct Turn {
+    id: String,
+    started: SystemTime,
+    state: State,
+    last_request: Option<String>,
+    steered_at: Option<SystemTime>,
+    work_label: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Running,
+    Completed,
+    Cancelled,
+}
+
+impl Turn {
+    fn observe(&mut self, item: Item<'_>, timestamp: Option<&str>) {
+        match item.kind {
+            "UserMessage" if item.client_id.is_some() => {
+                let Some(id) = item.id else {
+                    return;
+                };
+                if self.last_request.as_deref() == Some(id) {
+                    return;
+                }
+                if self.last_request.is_some() {
+                    self.steered_at = timestamp
+                        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+                        .map(SystemTime::from)
+                        .or(self.steered_at);
+                }
+                self.last_request = Some(id.to_owned());
+            }
+            "McpToolCall"
+                if item.server == Some("codex_app")
+                    && item.tool == Some("update_running_summary")
+                    && item.status == Some("completed") =>
+            {
+                if let Some(label) = item
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args["labels"].as_array())
+                    .and_then(|labels| labels.first())
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !label.is_empty() {
+                        self.work_label = Some(label.chars().take(80).collect());
+                    }
+                }
+            }
+            "CommandExecution" | "McpToolCall" | "FileChange" | "SubAgentActivity" => {
+                self.work_label
+                    .get_or_insert_with(|| "작업 진행".to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    fn markup(&self) -> String {
+        let mut phases = vec!["요청 검토"];
+        if let Some(label) = &self.work_label {
+            phases.push(label);
+        }
+        phases.push("응답 전달");
+        let complete = phases.len();
+        let active = usize::from(self.work_label.is_some());
+        let completed = if self.state == State::Completed {
+            complete
+        } else {
+            active
+        };
+        let mut progress = format!("{completed} / {complete} 완료");
+        if self.state == State::Running {
+            progress = format!("1개 실행 중 · {progress}");
+            if self.steered_at.is_some() {
+                progress.push_str(" · 추가 요청 검토 중");
+            }
+        }
+        let mut rows = String::new();
+        for (wave, name) in phases.into_iter().enumerate() {
+            let number = wave + 1;
+            let (status, state, progress_text, result_text) =
+                match (wave, self.state == State::Completed) {
+                    (_, true) if number == complete => {
+                        ("completed", "완료", "", "채팅 응답이 완료됐습니다.")
+                    }
+                    (_, true) => ("completed", "완료", "", ""),
+                    (index, false) if index < active => ("completed", "완료", "", ""),
+                    (index, false) if index > active => ("pending", "대기", "", ""),
+                    _ if self.state == State::Cancelled => {
+                        ("cancelled", "중단", "", "채팅 실행이 중단됐습니다.")
+                    }
+                    _ if self.steered_at.is_some() => (
+                        "in_progress",
+                        "진행 중",
+                        "추가 요청을 확인하고 있습니다.",
+                        "",
+                    ),
+                    _ if active == 0 => (
+                        "in_progress",
+                        "진행 중",
+                        "현재 요청을 확인하고 있습니다.",
+                        "",
+                    ),
+                    _ => (
+                        "in_progress",
+                        "진행 중",
+                        "현재 요청의 작업을 진행하고 있습니다.",
+                        "",
+                    ),
+                };
+            let after = if wave == 0 {
+                String::new()
+            } else {
+                wave.to_string()
+            };
+            let name = escape(name);
+            let node = format!(
+                include_str!("../../watcher/src/markup/node.html"),
+                status = status,
+                number = number,
+                wave = wave,
+                after = after,
+                name = name,
+                state = state,
+                progress_text = progress_text,
+                result_text = result_text,
+                attempt = 1,
+                detail = "",
+                history = "[]",
+                described_by = "",
+                assignee_label = "",
+                assignee_task = "",
+                relation = "",
+            );
+            rows.push_str(&format!("<section class=\"lane\" aria-labelledby=\"wave-{number}\"><h2 id=\"wave-{number}\">Wave {number}</h2><ul>{node}</ul></section>"));
+        }
+        let main = format!(
+            include_str!("../../watcher/src/markup/main.html"),
+            title = "현재 요청",
+            step_count = complete,
+            lane_count = complete,
+            completed = completed,
+            progress = progress,
+            rows = rows,
+        );
+        let run = fingerprint(self.id.as_bytes());
+        main.replacen(
+            r#"<header class="top">"#,
+            &format!(r#"<header class="top" data-workflow-turn="{run}">"#),
+            1,
+        )
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "these patterns match the crate-owned workflow template"
+)]
+fn settle_authored(main: &str, state: State) -> Option<String> {
+    static ACTIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)<button class="node (in_progress|verifying)"[^>]*>.*?</button>"#)
+            .expect("valid node markup pattern")
+    });
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<span class="state">[^<]*</span>"#).expect("valid stage label pattern")
+    });
+    static RESULT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"data-result="[^"]*""#).expect("valid result attribute pattern")
+    });
+    static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(<header class="top"><p>WorkFlow</p><span>)[0-9]+개 실행 중 · "#)
+            .expect("valid header summary pattern")
+    });
+    let (status, label, result, header) = match state {
+        State::Cancelled => ("cancelled", "중단", "채팅 실행이 중단됐습니다.", "중단 · "),
+        State::Completed => (
+            "blocked",
+            "확인 필요",
+            "채팅 응답은 끝났지만 이 단계의 종료는 확인되지 않았습니다.",
+            "확인 필요 · ",
+        ),
+        State::Running => return None,
+    };
+    if !ACTIVE.is_match(main) {
+        return None;
+    }
+    let markup = ACTIVE.replace_all(main, |captures: &Captures<'_>| {
+        let button = captures[0].replacen(
+            &format!(r#"class="node {}""#, &captures[1]),
+            &format!(r#"class="node {status}""#),
+            1,
+        );
+        let button = LABEL.replace(&button, format!(r#"<span class="state">{label}</span>"#));
+        RESULT
+            .replace(&button, format!(r#"data-result="{result}""#))
+            .into_owned()
+    });
+    Some(
+        COUNT
+            .replace(&markup, |capture: &Captures<'_>| {
+                format!("{}{header}", &capture[1])
+            })
+            .into_owned(),
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}

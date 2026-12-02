@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -11,7 +11,7 @@ import { z } from "zod";
 
 const home = join(homedir(), ".codex");
 const uiUri = "ui://workflow-dag/panel.html";
-const server = new McpServer({ name: "workflow_dag", version: "1.2.0" });
+const server = new McpServer({ name: "workflow_dag", version: "1.2.2" });
 const watchedRun = z.object({
   threadId: z.uuid(),
   viewerUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/[A-Za-z0-9_-]{27}\/workflow$/),
@@ -23,9 +23,9 @@ const observedPanel = z.object({
   selectedState: z.enum(["pending", "in_progress", "verifying", "completed", "failed", "blocked", "cancelled"]).optional(),
   attempt: z.number().int().positive().optional(),
   inspector: z.enum(["progress", "result"]).optional(),
-  running: z.array(z.number().int().positive()).max(500),
-  moving: z.array(z.number().int().positive()).max(500).optional(),
-  settled: z.array(z.number().int().positive()).max(500).optional(),
+  running: z.array(z.number().int().positive()).max(4096),
+  moving: z.array(z.number().int().positive()).max(4096).optional(),
+  settled: z.array(z.number().int().positive()).max(4096).optional(),
   done: z.number().int().nonnegative(),
   scroll: z.number().int().nonnegative(),
 });
@@ -50,6 +50,21 @@ async function readMain(path) {
 async function readSnapshot(run) {
   const { path } = await readViewer(run);
   return readMain(path);
+}
+
+function releaseMarker(path, run) {
+  return join(path, "panel-released", `${run.panelKey}-${run.panelId}`);
+}
+
+async function isReleased(path, run) {
+  if (!run.panelKey || !run.panelId) return false;
+  try {
+    await access(releaseMarker(path, run));
+    return true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return false;
+  }
 }
 
 function snapshotVersion(main) {
@@ -111,14 +126,19 @@ registerAppTool(server, "read_workflow_snapshot", {
 }, async ({ observed, after, ...run }) => {
   const main = await readSnapshot(run);
   const path = join(home, "workflow-panels", run.threadId);
-  if (run.panelKey && run.panelId && observed.mode === "fullscreen") {
+  const released = await isReleased(path, run);
+  if (!released && run.panelKey && run.panelId && observed.mode === "fullscreen") {
     const presence = join(path, "panel-presence");
     await mkdir(presence, { recursive: true, mode: 0o700 });
     await writeFile(join(presence, run.panelId), "", { mode: 0o600 });
+    if (await isReleased(path, run)) await rm(join(presence, run.panelId), { force: true });
+  }
+  for (const key of ["running", "moving", "settled"]) {
+    if (observed[key]) observed[key] = observed[key].slice(0, 500);
   }
   const receipt = JSON.stringify(observed);
   const observer = run.panelId ?? run.viewerUrl;
-  if (lastObservation.get(observer) !== receipt) {
+  if (!released && lastObservation.get(observer) !== receipt) {
     lastObservation.set(observer, receipt);
     await appendFile(join(path, "app-events.jsonl"),
       `${JSON.stringify({ at: new Date().toISOString(), ...observed })}\n`, { mode: 0o600 });
@@ -135,6 +155,8 @@ registerAppTool(server, "release_workflow_panel", {
   _meta: { ui: { visibility: ["app"] } },
 }, async (run) => {
   const { path } = await readViewer(run);
+  await mkdir(join(path, "panel-released"), { recursive: true, mode: 0o700 });
+  await writeFile(releaseMarker(path, run), "", { mode: 0o600 });
   await rm(join(path, "panel-presence", run.panelId), { force: true });
   lastObservation.delete(run.panelId);
   return { content: [] };

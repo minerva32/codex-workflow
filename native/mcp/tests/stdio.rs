@@ -161,3 +161,248 @@ fn honors_panel_key_across_url_rotation_and_returns_empty_after_an_idle_wait() {
         ROTATED_KEY
     );
 }
+
+#[test]
+fn follows_real_turn_events_on_the_same_panel_until_its_own_plan_arrives() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    assert_eq!(opened["_meta"]["main"], FIRST_MAIN);
+    let snapshot = client.directory.join("workflow.html");
+    let directory = client.directory.join("../../sessions/2026/12/01");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join(format!("rollout-{}.jsonl", support::THREAD));
+    let started = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let event = |kind, id| {
+        json!({"type":"event_msg","timestamp":started.to_rfc3339(),"payload":{"type":kind,"turn_id":id}}).to_string()
+    };
+    use std::io::Write as _;
+    let mut log = fs::File::create(log).unwrap();
+    write!(log, "{}", event("task_started", "follow-up")).unwrap();
+    let read = |client: &mut Client| {
+        client.tool("read_workflow_snapshot", observe(run, None))["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        read(&mut client),
+        FIRST_MAIN,
+        "partial JSONL is not an event"
+    );
+    let pending = client.request("tools/call", json!({"name": "read_workflow_snapshot", "arguments": observe(run, Some(&opened["_meta"]["version"]))}));
+    client.rpc("ping", json!({}));
+    writeln!(log, "\n{}", event("task_complete", "other")).unwrap();
+    let updated = client.output.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(updated["id"], pending);
+    assert!(
+        updated["result"]["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .contains("class=\"node in_progress\"")
+    );
+    let current = read(&mut client);
+    assert!(current.contains("요청 검토"));
+    assert!(current.contains("응답 전달"));
+    assert!(!current.contains("새 지시"));
+    writeln!(
+        log,
+        "{}",
+        json!({
+            "type":"event_msg","timestamp":started.to_rfc3339(),"payload":{
+                "type":"item_completed","turn_id":"follow-up","item":{
+                    "type":"McpToolCall","status":"completed","server":"codex_app",
+                    "tool":"update_running_summary","arguments":{"labels":["WorkFlow <상태> 검증"]}
+                }
+            }
+        })
+    )
+    .unwrap();
+    assert!(read(&mut client).contains("WorkFlow &lt;상태&gt; 검증"));
+    writeln!(log, "{}", event("turn_aborted", "follow-up")).unwrap();
+    assert!(read(&mut client).contains("class=\"node cancelled\""));
+    let next = event("task_started", "next-follow-up");
+    writeln!(log, "{next}\n{}", event("task_complete", "next-follow-up")).unwrap();
+    assert!(read(&mut client).contains("class=\"node completed\""));
+    atomic_write(&snapshot, NEXT_MAIN);
+    fs::File::open(&snapshot)
+        .unwrap()
+        .set_modified((started + chrono::Duration::seconds(1)).into())
+        .unwrap();
+    assert_eq!(read(&mut client), NEXT_MAIN);
+}
+
+#[test]
+fn keeps_the_live_graph_until_a_revised_plan_answers_steering() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    let directory = client.directory.join("../../sessions/2026/12/01");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join(format!("rollout-{}.jsonl", support::THREAD));
+    let started = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let planned = started + chrono::Duration::seconds(2);
+    let steered = started + chrono::Duration::seconds(3);
+    let graph = |time: chrono::DateTime<chrono::Utc>, phase| {
+        format!(
+            "<main>\n  <!-- WorkFlow plan: {} -->\n<header class=\"top\"><p>WorkFlow</p><span>진행 중</span></header><h1>{phase}</h1></main>",
+            time.timestamp_nanos_opt().unwrap()
+        )
+    };
+    let board = client.directory.join("workflow.html");
+    fs::write(&board, graph(planned, "기존 상세 단계")).unwrap();
+    let evt = |when: chrono::DateTime<chrono::Utc>, payload| {
+        json!({"type":"event_msg","timestamp":when.to_rfc3339(),"payload":payload}).to_string()
+    };
+    let msg = |id| json!({"type":"item_completed","turn_id":"active","item":{"type":"UserMessage","id":id,"client_id":id}});
+    fs::write(
+        &log,
+        format!(
+            "{}\n{}\n{}\n",
+            evt(started, json!({"type":"task_started","turn_id":"active"})),
+            evt(started, msg("original")),
+            evt(steered, msg("add-on"))
+        ),
+    )
+    .unwrap();
+    let read = |client: &mut Client| {
+        client.tool("read_workflow_snapshot", observe(run, None))["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let current = read(&mut client);
+    assert!(current.contains("기존 상세 단계"));
+    assert!(current.contains("추가 요청 검토 중"));
+    fs::write(&board, graph(planned, "기존 작업 진행 갱신")).unwrap();
+    assert!(read(&mut client).contains("추가 요청 검토 중"));
+    let revised = graph(
+        steered + chrono::Duration::seconds(1),
+        "추가 단계가 반영된 그래프",
+    );
+    fs::write(&board, &revised).unwrap();
+    assert_eq!(read(&mut client), revised);
+}
+
+#[test]
+fn reconciles_an_authored_board_after_abort_and_preserves_completed_results() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    let directory = client.directory.join("../../sessions/2026/12/01");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join(format!("rollout-{}.jsonl", support::THREAD));
+    let now = chrono::Utc::now();
+    let event = |kind, id| {
+        json!({"type":"event_msg","timestamp":now.to_rfc3339(),"payload":{"type":kind,"turn_id":id}}).to_string()
+    };
+    let started = event("task_started", "authored");
+    let ended = event("turn_aborted", "authored");
+    fs::write(&log, format!("{started}\n{ended}\n")).unwrap();
+    let revision = (now + chrono::Duration::milliseconds(200))
+        .timestamp_nanos_opt()
+        .unwrap();
+    let board = format!(
+        r#"<main>
+  <!-- WorkFlow plan: {revision} -->
+  <header class="top"><p>WorkFlow</p><span>1개 실행 중 · 1 / 3 완료</span></header>
+  <button class="node completed" data-result="preserved result"><span class="state">완료</span></button>
+  <button class="node verifying" data-result=""><span class="state">검증 중</span></button>
+  <button class="node pending" data-result=""><span class="state">대기</span></button></main>"#
+    );
+    let path = client.directory.join("workflow.html");
+    atomic_write(&path, &board);
+    let latest = client.tool("read_workflow_snapshot", observe(run, None));
+    let main = latest["structuredContent"]["main"].as_str().unwrap();
+    assert!(main.contains("class=\"node cancelled\""));
+    assert!(main.contains("class=\"node pending\"") && main.contains("preserved result"));
+    assert!(!main.contains("1개 실행 중"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), board);
+    let started = event("task_started", "completed");
+    let ended = event("task_complete", "completed");
+    atomic_write(&log, &format!("{started}\n{ended}\n"));
+    let latest = client.tool("read_workflow_snapshot", observe(run, None));
+    let main = latest["structuredContent"]["main"].as_str().unwrap();
+    assert!(main.contains("class=\"node blocked\"") && main.contains("확인 필요"));
+    assert!(main.contains("preserved result"));
+}
+
+#[test]
+fn distinguishes_short_turns_and_rewinds_a_replaced_transcript() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    let directory = client.directory.join("../../sessions/2026/12/01");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("rollout-{}.jsonl", support::THREAD));
+    let started = chrono::Utc::now() + chrono::Duration::seconds(5);
+    let event = |kind, turn| {
+        json!({"type":"event_msg","timestamp":started.to_rfc3339(),"payload":{"type":kind,"turn_id":turn}}).to_string()
+    };
+    let pair = |turn| {
+        format!(
+            "{}\n{}\n",
+            event("task_started", turn),
+            event("task_complete", turn)
+        )
+    };
+    fs::write(&path, pair("a")).unwrap();
+    let first = client.tool("read_workflow_snapshot", observe(run, None));
+    use std::io::Write as _;
+    write!(
+        fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{}",
+        pair("b")
+    )
+    .unwrap();
+    let second = client.tool("read_workflow_snapshot", observe(run, None));
+    assert_ne!(
+        first["structuredContent"]["version"],
+        second["structuredContent"]["version"]
+    );
+    let third = event("task_started", "c");
+    atomic_write(
+        &path,
+        &format!("{third}\n{{\"filler\":\"{}\"}}\n", "x".repeat(2048)),
+    );
+    let result = client.tool("read_workflow_snapshot", observe(run, None));
+    assert!(
+        result["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .contains("class=\"node in_progress\"")
+    );
+}
+
+#[test]
+fn preserves_release_across_restart_and_accepts_a_large_observation() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let old = &opened["_meta"]["run"];
+    let old_id = old["panelId"].as_str().unwrap();
+    let presence = client.directory.join("panel-presence");
+    client.tool("read_workflow_snapshot", observe(old, None));
+    assert!(presence.join(old_id).exists());
+    assert_eq!(
+        client.tool("release_workflow_panel", old.clone()),
+        json!({"content": []})
+    );
+    client.restart();
+    assert_eq!(
+        client.tool("read_workflow_snapshot", observe(old, None))["structuredContent"]["main"],
+        FIRST_MAIN
+    );
+    assert!(!presence.join(old_id).exists());
+    let new = client.open(URL)["_meta"]["run"].clone();
+    assert_ne!(new["panelId"], old["panelId"]);
+    let mut argument = observe(&new, None);
+    argument["observed"]["settled"] = json!((1..=501).collect::<Vec<_>>());
+    assert_eq!(
+        client.tool("read_workflow_snapshot", argument)["structuredContent"]["main"],
+        FIRST_MAIN
+    );
+    assert!(presence.join(new["panelId"].as_str().unwrap()).exists());
+    let observations = fs::read_to_string(client.directory.join("app-events.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(observations.lines().last().unwrap()).unwrap();
+    assert_eq!(last["settled"].as_array().unwrap().len(), 500);
+}

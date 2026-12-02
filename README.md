@@ -19,8 +19,8 @@ Download the `macos-arm64.tar.gz` package and `SHA256SUMS` from the [latest rele
 
 ```sh
 shasum -a 256 -c SHA256SUMS
-tar -xzf codex-workflow-v1.2.0-macos-arm64.tar.gz
-cd codex-workflow-v1.2.0
+tar -xzf codex-workflow-v1.2.2-macos-arm64.tar.gz
+cd codex-workflow-v1.2.2
 ```
 
 Use the filenames from the release you download, then continue to **Register WorkFlow** below.

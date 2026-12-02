@@ -31,6 +31,7 @@
     header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .35rem .75rem; }
     .top { color: var(--muted); font-size: .82rem; font-weight: 650; }
     .top span { font-variant-numeric: tabular-nums; }
+    .connection-status:not(:empty) { margin-top: .3rem; color: var(--danger); font-size: .82rem; }
     progress { display: block; width: 100%; height: .28rem; appearance: none; border: 0; border-radius: 1rem; background: var(--line); accent-color: var(--accent); }
     progress::-webkit-progress-bar { border-radius: inherit; background: var(--line); }
     progress::-webkit-progress-value { border-radius: inherit; background: var(--accent); }
@@ -45,6 +46,11 @@
     .icon { display: block; width: 1.125rem; height: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
     .motion-toggle[aria-pressed="false"] .resume-icon, .motion-toggle[aria-pressed="true"] .pause-icon { display: none; }
     .viewport { container-type: inline-size; margin-top: .8rem; max-block-size: max(10rem, calc(100dvh - 10.5rem)); overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
+    .active-stages { max-inline-size: 100%; margin-top: .65rem; padding: .25rem .45rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: var(--text); font: inherit; font-size: .82rem; }
+    .active-stages + .viewport { margin-top: .45rem; }
+    .active-stages[hidden] + .viewport { margin-top: .8rem; }
+    :root, .viewport { scrollbar-width: none; }
+    ::-webkit-scrollbar { display: none; }
     .viewport.can-pan .graph { cursor: grab; }
     .viewport.is-panning, .viewport.is-panning :is(.graph, .node) { cursor: grabbing; user-select: none; }
     .graph {
@@ -91,7 +97,7 @@
     }
     .node-name { font-size: .88rem; line-height: 1.35; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
     .node:hover { border-color: var(--edge); }
-    .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible, .active-stages:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .node:is(.in_progress, .verifying) { border-color: var(--accent); background: color-mix(in srgb, var(--selection) 48%, var(--card)); }
     .node[aria-pressed="true"] { border-color: var(--accent); background: var(--selection); }
     .state { color: var(--muted); font-size: .73rem; font-weight: 600; }
@@ -147,14 +153,25 @@
 <body>
 <!-- workflow -->
 <script>
-function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
+function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialVersion } = {}) {
   const svgNamespace = 'http://www.w3.org/2000/svg';
+  const minimumZoom = .9;
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];
   const nodeName = node => node.querySelector('.node-name').textContent;
   const isActive = node => node?.matches?.('.in_progress, .verifying');
   const isSettled = node => node.matches('.completed, .failed, .blocked, .cancelled');
+  const isRestart = (previous, node) => previous && isActive(node) && (previous.dataset.attempt !== node.dataset.attempt
+    || (!isActive(previous) && (Number(node.dataset.attempt) > 1 || !previous.classList.contains('pending'))));
   const graphObserver = new ResizeObserver(scheduleEdges);
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const connectionStatus = document.createElement('p');
+  connectionStatus.className = 'connection-status';
+  connectionStatus.setAttribute('role', 'status');
+  const activeStages = document.createElement('select');
+  activeStages.className = 'active-stages';
+  activeStages.setAttribute('aria-label', '진행 중인 작업으로 이동');
+  activeStages.hidden = true;
+  let activeChoices = '';
   let main = document.querySelector('main');
   let snapshot = main.outerHTML;
   let lastHtml;
@@ -182,12 +199,24 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     return new Map([...container.querySelectorAll('.node')].map(node => [node.dataset.step, node]));
   }
 
-  function mount(preferredStep) {
+  function mount(preferredStep, previousEdges = []) {
     graphObserver.disconnect();
     main.querySelector('.theme-toggle')?.remove();
+    main.querySelector('.top').after(connectionStatus);
     graph = main.querySelector('.graph');
+    graph.parentElement.before(activeStages);
     nodes = indexNodes(graph);
     edges = new Map();
+    const svg = graph.querySelector('.edges');
+    for (const [key, edge] of previousEdges) {
+      const { from, to } = edge.dataset;
+      const node = nodes.get(to);
+      if (!node) continue;
+      const incoming = dependencies(node);
+      if (from ? !incoming.includes(from) : incoming.length) continue;
+      edges.set(key, edge);
+      svg.append(edge);
+    }
     const oldSummary = main.querySelector('#detail > .summary');
     if (oldSummary) {
       const update = document.createElement('div');
@@ -338,12 +367,13 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     }
   }
 
-  function drawEdge(svg, sourceId, id, node, connector) {
+  function drawEdge(svg, sourceId, id, node, connector, previousNode) {
     const edge = edgeFor(svg, sourceId, id);
     const source = nodes.get(sourceId);
     const running = isActive(node);
-    const entering = running && edge.dataset.attempt !== undefined
-      && (!edge.classList.contains('running') || edge.dataset.attempt !== node.dataset.attempt);
+    const entering = running && (edge.dataset.attempt === undefined
+      ? previousNode && (!isActive(previousNode) || previousNode.dataset.attempt !== node.dataset.attempt)
+      : !edge.classList.contains('running') || edge.dataset.attempt !== node.dataset.attempt);
     if (edge.dataset.attempt !== node.dataset.attempt) edge.dataset.attempt = node.dataset.attempt;
     edge.classList.toggle('lead', !source);
     edge.classList.toggle('waiting', node.classList.contains('pending'));
@@ -361,7 +391,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     });
   }
 
-  function drawEdges() {
+  function drawEdges(previousNodes) {
     const viewport = graph.parentElement;
     viewport.classList.toggle('can-pan', viewport.scrollWidth > viewport.clientWidth);
     const bounds = graph.getBoundingClientRect();
@@ -387,7 +417,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
         const x2 = target.left - 3;
         const y2 = target.top + target.height / 2;
         const stopX = x2 - 6;
-        drawEdge(svg, '', id, node, `M ${Math.max(3, stopX - 21)} ${y2} H ${x2}`);
+        drawEdge(svg, '', id, node, `M ${Math.max(3, stopX - 21)} ${y2} H ${x2}`, previousNodes?.get(id));
       }
       incoming.forEach((sourceId, index) => {
         const source = rects.get(sourceId);
@@ -408,7 +438,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
              H ${entry - radius} Q ${entry} ${rail} ${entry} ${rail - radius}
              V ${y2 + radius} Q ${entry} ${y2} ${stopX} ${y2}`
           : `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${stopX} ${y2}`;
-        drawEdge(svg, sourceId, id, node, `${connector.replace(/\s+/g, ' ')} H ${x2}`);
+        drawEdge(svg, sourceId, id, node, `${connector.replace(/\s+/g, ' ')} H ${x2}`, previousNodes?.get(id));
       });
     }
   }
@@ -424,44 +454,31 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     }
   }
 
-  function followCurrentWork(preferred) {
-    const viewport = main.querySelector('.viewport');
-    if (!following || viewport.contains(document.activeElement)) return;
-    const ordered = [...nodes.values()];
-    const active = ordered.filter(isActive);
-    const current = isActive(preferred) ? preferred : isActive(selected) ? selected : active.at(-1);
-    const target = current ?? (ordered.every(isSettled) ? ordered.at(-1) : selected);
-    const revealed = active.length ? active : [target];
+  function measureNodes(revealed) {
+    const rects = revealed.map(node => node.getBoundingClientRect());
+    return {
+      left: Math.min(...rects.map(rect => rect.left)),
+      right: Math.max(...rects.map(rect => rect.right)),
+      top: Math.min(...rects.map(rect => rect.top)),
+      bottom: Math.max(...rects.map(rect => rect.bottom)),
+    };
+  }
 
-    function measureNodes() {
-      const rects = revealed.map(node => node.getBoundingClientRect());
-      return {
-        left: Math.min(...rects.map(rect => rect.left)),
-        right: Math.max(...rects.map(rect => rect.right)),
-        top: Math.min(...rects.map(rect => rect.top)),
-        bottom: Math.max(...rects.map(rect => rect.bottom)),
-      };
-    }
-
-    const previousZoom = graph.style.zoom;
+  function setGraphZoom(zoom) {
     graph.style.zoom = '';
     graph.style.inlineSize = '';
     graph.style.minInlineSize = '';
-    if (active.length > 1) {
-      const bounds = measureNodes();
-      const zoom = Math.min(1, (viewport.clientWidth - 20) / (bounds.right - bounds.left),
-        (viewport.clientHeight - 20) / (bounds.bottom - bounds.top));
-      if (zoom > 0 && zoom < 1) {
-        // Lock the layout width so zoom does not redistribute the spare space between waves.
-        graph.style.inlineSize = `${graph.getBoundingClientRect().width}px`;
-        graph.style.minInlineSize = '0';
-        graph.style.zoom = String(zoom);
-      }
-    }
-    if (graph.style.zoom !== previousZoom) scheduleEdges();
-    if (selected !== target) selectNode(target);
+    if (zoom >= 1) return;
+    // Lock the layout width so zoom does not redistribute the spare space between waves.
+    graph.style.inlineSize = `${graph.getBoundingClientRect().width}px`;
+    graph.style.minInlineSize = '0';
+    graph.style.zoom = String(zoom);
+  }
+
+  function scrollNodesIntoView(revealed) {
+    const viewport = graph.parentElement;
     const frame = viewport.getBoundingClientRect();
-    const bounds = measureNodes();
+    const bounds = measureNodes(revealed);
     const left = bounds.left < frame.left + 8 || bounds.right > frame.left + viewport.clientWidth - 8
       ? viewport.scrollLeft + (bounds.left + bounds.right) / 2 - frame.left - viewport.clientWidth / 2 : viewport.scrollLeft;
     const top = bounds.top < frame.top + 8 || bounds.bottom > frame.top + viewport.clientHeight - 8
@@ -469,6 +486,43 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     if (left !== viewport.scrollLeft || top !== viewport.scrollTop) {
       viewport.scrollTo({left, top, behavior: motionEnabled() ? 'smooth' : 'instant'});
     }
+  }
+
+  function followCurrentWork(preferred, move = true) {
+    const viewport = graph.parentElement;
+    const ordered = [...nodes.values()];
+    const active = ordered.filter(isActive);
+    let target = selected;
+    const autoFollowing = following && !viewport.contains(document.activeElement);
+    if (autoFollowing) {
+      const current = isActive(preferred) ? preferred : isActive(selected) ? selected : active.at(-1);
+      const required = current ? null : new Set(ordered.filter(node => node.classList.contains('pending')).flatMap(dependencies));
+      const blocker = required && ordered.findLast(node => required.has(node.dataset.step) && node.matches('.failed, .blocked'));
+      target = current ?? blocker ?? (ordered.every(isSettled) ? ordered.at(-1) : selected);
+    }
+    const canFollow = autoFollowing && (move || target !== selected);
+    const previousZoom = graph.style.zoom;
+    if (canFollow) setGraphZoom(1);
+    const bounds = active.length > 1 ? measureNodes(active) : null;
+    const scale = Number(graph.style.zoom) || 1;
+    const fit = bounds ? Math.min(1, scale * (viewport.clientWidth - 20) / (bounds.right - bounds.left),
+      scale * (viewport.clientHeight - 20) / (bounds.bottom - bounds.top)) : 1;
+    const separated = fit < minimumZoom;
+    const choices = separated ? active.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeName(node)}`]) : [];
+    const choiceKey = JSON.stringify(choices);
+    if (choiceKey !== activeChoices) {
+      const placeholder = new Option(`진행 중인 작업 ${choices.length}개`, '');
+      activeStages.replaceChildren(placeholder, ...choices.map(([id, label]) => new Option(label, id)));
+      activeChoices = choiceKey;
+    }
+    if (!separated && document.activeElement === activeStages) main.querySelector('.follow-toggle')?.focus({preventScroll: true});
+    activeStages.hidden = !separated;
+    if (!canFollow) return;
+
+    if (!separated && fit < 1) setGraphZoom(fit);
+    if (graph.style.zoom !== previousZoom) scheduleEdges();
+    if (selected !== target) selectNode(target);
+    scrollNodesIntoView(active.length && !separated ? active : [target]);
   }
 
   function setFollowing(value) {
@@ -499,7 +553,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
 
   function updateGraph(next) {
     const incoming = indexNodes(next);
-    const sameTopology = Boolean(main.querySelector('.follow-toggle')) === Boolean(next.querySelector('.follow-toggle'))
+    const sameTurn = main.querySelector('.top').dataset.workflowTurn === next.querySelector('.top').dataset.workflowTurn;
+    const sameTopology = sameTurn && Boolean(main.querySelector('.follow-toggle')) === Boolean(next.querySelector('.follow-toggle'))
       && Boolean(main.querySelector('.detail-assignee')) === Boolean(next.querySelector('.detail-assignee'))
       && incoming.size === nodes.size && [...incoming].every(([id, node]) => {
       const current = nodes.get(id);
@@ -507,34 +562,55 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     });
     if (!sameTopology) {
       endPan();
-      const scrollLeft = main.querySelector('.viewport').scrollLeft;
-      const focusedStep = document.activeElement?.dataset.step;
+      const { scrollLeft, scrollTop } = graph.parentElement;
+      const zoom = Number(graph.style.zoom) || 1;
+      const focused = document.activeElement;
+      const control = ['.viewport', '.follow-toggle', '.motion-toggle', '.active-stages', '.attempt-history summary']
+        .find(selector => main.contains(focused) && focused.matches(selector));
       const selectedStep = selected.dataset.step;
+      const historyWasOpen = main.querySelector('.attempt-history')?.open;
+      const previousNodes = sameTurn ? nodes : undefined;
+      const shouldFollow = !sameTurn || !incoming.has(selectedStep) || [...incoming].some(([id, node]) => {
+        const previous = previousNodes?.get(id);
+        return previous ? previous.className !== node.className || previous.dataset.attempt !== node.dataset.attempt : !node.classList.contains('pending');
+      });
+      const restarted = [...incoming.values()].findLast(node => isRestart(previousNodes?.get(node.dataset.step), node));
       main.replaceWith(next);
       main = next;
-      mount(selectedStep);
+      mount(sameTurn ? selectedStep : undefined, sameTurn ? edges : undefined);
       setFollowing(following);
-      main.querySelector('.viewport').scrollLeft = scrollLeft;
-      nodes.get(focusedStep)?.focus({preventScroll: true});
+      const history = main.querySelector('.attempt-history');
+      const sameSelection = sameTurn && selected.dataset.step === selectedStep;
+      if (sameSelection && history && !history.hidden) history.open = historyWasOpen;
+      if (sameTurn) {
+        setGraphZoom(zoom);
+        graph.parentElement.scrollTo({left: scrollLeft, top: scrollTop, behavior: 'instant'});
+        nodes.get(focused?.dataset.step)?.focus({preventScroll: true});
+      }
+      if (control && (control !== '.attempt-history summary' || sameSelection && !history?.hidden)) {
+        main.querySelector(control)?.focus({preventScroll: true});
+      }
       syncMotionControl();
-      followCurrentWork();
-      scheduleEdges();
+      followCurrentWork(restarted, shouldFollow);
+      drawEdges(previousNodes);
       return;
     }
 
     for (const selector of ['h1', '.top p', '.top span']) setText(main.querySelector(selector), next.querySelector(selector).textContent);
     const progress = main.querySelector('progress');
     const nextProgress = next.querySelector('progress');
+    if (progress.max !== nextProgress.max) progress.max = nextProgress.max;
     if (progress.value !== nextProgress.value) progress.value = nextProgress.value;
     let statusesChanged = false;
     let attemptsChanged = false;
     let inspectorChanged = false;
+    let activeNameChanged = false;
     let restarted;
     for (const [id, node] of nodes) {
       const update = incoming.get(id);
       const stateChanged = node.className !== update.className;
       const attemptChanged = node.dataset.attempt !== update.dataset.attempt;
-      if (isActive(update) && (attemptChanged || (stateChanged && !isActive(node) && (Number(update.dataset.attempt) > 1 || !node.classList.contains('pending'))))) restarted = node;
+      if (isRestart(node, update)) restarted = node;
       if (stateChanged) node.className = update.className;
       statusesChanged ||= stateChanged;
       attemptsChanged ||= attemptChanged;
@@ -547,6 +623,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
       }
       if (attemptChanged && update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
       const nameChanged = setText(node.querySelector('.node-name'), nodeName(update));
+      activeNameChanged ||= nameChanged && isActive(node);
       const stateTextChanged = setText(node.querySelector('.state'), update.querySelector('.state').textContent);
       const assignee = node.querySelector('.node-assignee');
       const nextAssignee = update.querySelector('.node-assignee');
@@ -569,6 +646,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     }
     if (inspectorChanged) updateInspector();
     if (statusesChanged || attemptsChanged) followCurrentWork(restarted);
+    else if (activeNameChanged) followCurrentWork(undefined, false);
     if (statusesChanged || attemptsChanged) scheduleEdges();
   }
 
@@ -600,6 +678,17 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
     });
   }
   window.addEventListener('blur', endPan);
+
+  activeStages.addEventListener('change', () => {
+    const node = nodes.get(activeStages.value);
+    activeStages.value = '';
+    if (!node) return;
+    setFollowing(false);
+    setGraphZoom(1);
+    selectNode(node);
+    scrollNodesIntoView([node]);
+    scheduleEdges();
+  });
 
   document.addEventListener('click', event => {
     const button = event.target.closest('.node');
@@ -637,37 +726,49 @@ function startWorkflowPanel(readSnapshot, { continuous = false } = {}) {
   });
 
   if (readSnapshot) {
+    let failures = 0;
+    let timer;
+    let version = initialVersion;
     async function refresh() {
       let delay = continuous ? 120 : graph.querySelector('.in_progress, .verifying') ? 850 : 2500;
       try {
         if (continuous || !document.hidden) {
-          const html = await readSnapshot();
+          const update = await readSnapshot(version);
+          if (signal?.aborted) return;
+          const html = typeof update === 'string' ? update : update.main;
           if (html && html !== lastHtml) {
             const page = new DOMParser().parseFromString(html, 'text/html');
-            const next = page.querySelector('main');
-            if (next) {
-              const markup = next.outerHTML;
-              if (markup !== snapshot) {
-                updateGraph(next);
-                snapshot = markup;
-              }
-              lastHtml = html;
+            const next = page.querySelector('main:has(.graph .node)');
+            if (!next) throw new Error('Workflow snapshot unavailable.');
+            const markup = next.outerHTML;
+            if (markup !== snapshot) {
+              updateGraph(next);
+              snapshot = markup;
             }
+            lastHtml = html;
           }
+          if (typeof update !== 'string') version = update.version;
+          if (failures >= 2) setText(connectionStatus, '');
+          failures = 0;
         }
       } catch {
+        if (signal?.aborted) return;
+        failures++;
+        if (failures >= 2) setText(connectionStatus, '연결이 끊겨 마지막으로 확인한 상태를 표시합니다. 다시 연결하는 중입니다.');
         delay = 1800;
       }
-      setTimeout(refresh, delay);
+      timer = setTimeout(refresh, delay);
     }
-    setTimeout(refresh, 0);
+    timer = setTimeout(refresh, 0);
+    signal?.addEventListener('abort', () => clearTimeout(timer), {once: true});
   }
 }
 
 if (document.querySelector('.graph')) {
   startWorkflowPanel(location.protocol === 'http:' ? async () => {
     const response = await fetch(location.href, { cache: 'no-store' });
-    return response.ok ? response.text() : '';
+    if (!response.ok) throw new Error(`Workflow snapshot unavailable (${response.status}).`);
+    return response.text();
   } : undefined);
 }
 </script>

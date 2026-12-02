@@ -1,7 +1,29 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "WorkFlow", version: "1.2.0" }, {}, { autoResize: false });
-let activeRun;
+const app = new App({ name: "WorkFlow", version: "1.2.2" }, {}, { autoResize: false });
+const maxObservedStages = 500;
+let activeMount;
+
+function mountPanelId(initialId) {
+  const crypto = globalThis.crypto;
+  if (crypto?.randomUUID) return crypto.randomUUID();
+  if (!crypto?.getRandomValues) return initialId;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function observedSteps(selector, field, include = () => true) {
+  const steps = new Set();
+  for (const element of document.querySelectorAll(selector)) {
+    if (!include(element)) continue;
+    steps.add(Number(element.dataset[field]));
+    if (steps.size === maxObservedStages) break;
+  }
+  return [...steps];
+}
 
 function applyTheme(context) {
   if (context?.theme === "dark" || context?.theme === "light") {
@@ -11,10 +33,14 @@ function applyTheme(context) {
 
 app.onhostcontextchanged = applyTheme;
 app.onteardown = async () => {
-  const run = activeRun;
-  activeRun = undefined;
-  if (run?.panelKey && run?.panelId) {
-    await app.callServerTool({ name: "release_workflow_panel", arguments: run }).catch(() => {});
+  const mount = activeMount;
+  activeMount = undefined;
+  if (mount) {
+    const { run, controller } = mount;
+    controller.abort();
+    if (run.panelKey && run.panelId) {
+      await app.callServerTool({ name: "release_workflow_panel", arguments: run }).catch(() => {});
+    }
   }
   return {};
 };
@@ -22,38 +48,39 @@ app.ontoolresult = async (result) => {
   const placeholder = document.querySelector("#workflow-loading");
   if (!placeholder) return;
   const { run, main } = result._meta ?? {};
-  let after = result._meta?.version;
-  const initial = new DOMParser().parseFromString(main ?? "", "text/html").querySelector("main:has(.graph)");
+  const initial = new DOMParser().parseFromString(main ?? "", "text/html").querySelector("main:has(.graph .node)");
   if (!run || !initial) {
     placeholder.textContent = "WorkFlow를 불러오지 못했습니다.";
     return;
   }
-  activeRun = run;
+  const mountedRun = { ...run, panelId: mountPanelId(run.panelId) };
+  const controller = new AbortController();
+  activeMount = { run: mountedRun, controller };
   placeholder.replaceWith(initial);
-  globalThis.startWorkflowPanel(async () => {
-    if (!activeRun) return "";
+  globalThis.startWorkflowPanel(async (after) => {
     const selection = document.querySelector(".node[aria-pressed='true']");
     const selected = Number(selection?.dataset.step);
-    const moving = [...document.querySelectorAll(".edge.running")]
-      .filter((edge) => edge.getAnimations({ subtree: true }).some((animation) => animation.playState === "running"))
-      .map((edge) => Number(edge.dataset.to));
     const observed = {
       mode: app.getHostContext()?.displayMode,
       selected: selected || undefined,
       selectedState: selection?.classList[1],
       attempt: Number(selection?.dataset.attempt) || undefined,
       inspector: document.querySelector(".stage-update").dataset.kind || undefined,
-      running: [...document.querySelectorAll(".node:is(.in_progress, .verifying)")].map((node) => Number(node.dataset.step)),
-      moving: [...new Set(moving)],
-      settled: [...new Set([...document.querySelectorAll(".edge.completed")].map((edge) => Number(edge.dataset.to)))],
+      running: observedSteps(".node:is(.in_progress, .verifying)", "step"),
+      moving: observedSteps(".edge.running", "to", (edge) => edge.getAnimations({ subtree: true })
+        .some((animation) => animation.playState === "running")),
+      settled: observedSteps(".edge.completed", "to"),
       done: document.querySelector("progress").value,
       scroll: Math.max(0, Math.round(document.querySelector(".viewport").scrollLeft)),
     };
-    const snapshot = await app.callServerTool({ name: "read_workflow_snapshot", arguments: { ...run, observed, after } });
-    if (snapshot.isError || !snapshot.structuredContent) throw new Error("Workflow snapshot unavailable.");
-    after = snapshot.structuredContent.version;
-    return snapshot.structuredContent?.main ?? "";
-  }, { continuous: true });
+    const snapshot = await app.callServerTool({ name: "read_workflow_snapshot", arguments: { ...mountedRun, observed, after } },
+      { signal: controller.signal });
+    const content = snapshot.structuredContent;
+    if (snapshot.isError || typeof content?.main !== "string" || typeof content?.version !== "string") {
+      throw new Error("Workflow snapshot unavailable.");
+    }
+    return content;
+  }, { continuous: true, signal: controller.signal, initialVersion: result._meta?.version });
 };
 
 app.connect().then(() => applyTheme(app.getHostContext())).catch(() => {

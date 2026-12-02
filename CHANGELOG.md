@@ -1,5 +1,20 @@
 # Changelog
 
+Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
+
+## [1.2.2] · 2026-12-02
+
+- Reconcile unfinished stages when a Codex turn ends or is interrupted. Distinguish consecutive short turns and refresh the live view promptly when the session log changes or is replaced.
+- Track a reserved retry after the last worker fails, skip malformed transcript records, and merge late results for the current attempt while monitoring is active. Distinguish a queued plan revision from an applied one.
+- Focus a stage that blocks downstream work. Preserve scroll, keyboard focus, attempt history, and arrow entrance motion across plan revisions. Offer readable navigation between widely separated active stages.
+- Keep snapshot updates available for large graphs, show reconnecting status when refreshes fail, and prevent late polls from reactivating a closed tab.
+
+## 1.2.1 · 2026-12-01
+
+- Show the current request's stages in the same tab after a completed turn. Use the detailed graph as soon as it is available.
+- Flag instructions added during a running turn. Apply plan revisions while the native watcher continues to track worker progress and attempts.
+- Hide scrollbars while keeping graph panning and scrolling available.
+
 ## [1.2.0] · 2026-12-01
 
 - Run the event watcher and MCP server as native Rust executables. Keep the Python and Node.js launch paths available in source builds.
@@ -19,6 +34,7 @@
 - Show a horizontal live graph with waves, subagent lifecycle updates, stage details, and retry history.
 - Follow active work automatically and support manual panning, an animation pause control, and the Codex theme.
 
+[1.2.2]: https://github.com/minerva32/codex-workflow/releases/tag/v1.2.2
 [1.2.0]: https://github.com/minerva32/codex-workflow/releases/tag/v1.2.0
 [1.1.1]: https://github.com/minerva32/codex-workflow/tree/62383b25b33c98890b6a7f6219e2337b766aebdf
 [1.1.0]: https://github.com/minerva32/codex-workflow/tree/dc568a28f0d1b739a5f230e0a7793878a8cd9e26

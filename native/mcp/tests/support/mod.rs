@@ -22,6 +22,11 @@ pub(crate) const ROTATED_URL: &str = "http://127.0.0.1:54321/abcdefghijklmnopqrs
 pub(crate) const URI: &str = "ui://workflow-dag/panel.html";
 pub(crate) const FIRST_MAIN: &str = "<main>first workflow</main>";
 pub(crate) const NEXT_MAIN: &str = "<main>next workflow</main>";
+const BINARY: &str = if cfg!(windows) {
+    "workflow-mcp.exe"
+} else {
+    "workflow-mcp"
+};
 
 pub(crate) struct Client {
     home: PathBuf,
@@ -45,11 +50,7 @@ impl Client {
             "<body><!-- workflow --></body>",
         )
         .unwrap();
-        let binary = home.join(if cfg!(windows) {
-            "workflow-mcp.exe"
-        } else {
-            "workflow-mcp"
-        });
+        let binary = home.join(BINARY);
         fs::copy(env!("CARGO_BIN_EXE_workflow-mcp"), &binary).unwrap();
         fs::write(home.join("panel.js"), r#"window.bridge = '$& </script>'"#).unwrap();
         atomic_write(
@@ -60,9 +61,22 @@ impl Client {
             &directory.join("workflow.html"),
             &format!("<html>{FIRST_MAIN}</html>"),
         );
-        let mut process = Command::new(binary)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
+        let (process, input, output) = Self::spawn(&home);
+        Self {
+            home,
+            directory,
+            process,
+            input,
+            output,
+            id: 0,
+        }
+    }
+
+    fn spawn(home: &Path) -> (Child, ChildStdin, Receiver<Value>) {
+        let mut process = Command::new(home.join(BINARY))
+            .env("HOME", home)
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("USERPROFILE", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -78,14 +92,13 @@ impl Client {
                 }
             }
         });
-        Self {
-            home,
-            directory,
-            process,
-            input,
-            output,
-            id: 0,
-        }
+        (process, input, output)
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+        (self.process, self.input, self.output) = Self::spawn(&self.home);
     }
 
     pub(crate) fn request(&mut self, method: &str, params: Value) -> u64 {

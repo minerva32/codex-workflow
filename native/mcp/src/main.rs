@@ -4,6 +4,7 @@ mod resource;
 mod rpc;
 mod schema;
 mod tools;
+mod turns;
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -34,13 +35,16 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("Home directory unavailable"))?
         .join(".codex");
     let bridge = std::env::current_exe()?.with_file_name("panel.js");
+    let session_home = std::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| home.clone(), PathBuf::from);
     let (sender, receiver) = mpsc::channel();
     let input = sender.clone();
     thread::Builder::new()
         .name("workflow-stdin".to_owned())
         .spawn(move || read_input(&input))?;
     let mut server = Server {
-        panels: Panels::new(home.join("workflow-panels")),
+        panels: Panels::new(home.join("workflow-panels"), session_home.join("sessions")),
         home,
         bridge,
         polls: Polls::new(sender),

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
@@ -10,12 +13,14 @@ use crate::panels::Panels;
 use crate::tools::{self, Run};
 
 const WAIT: Duration = Duration::from_millis(6500);
+const TRANSCRIPT_PROBE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Polls {
     watchers: HashMap<PathBuf, RegisteredWatcher>,
     generation: u64,
     pending: Vec<Pending>,
     events: Sender<crate::Event>,
+    probe_at: Instant,
 }
 
 struct RegisteredWatcher {
@@ -34,6 +39,37 @@ struct Pending {
     after: String,
     path: PathBuf,
     deadline: Instant,
+    transcript: Option<PathBuf>,
+    stamp: Option<FileStamp>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    length: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: metadata.modified().ok()?,
+        length: metadata.len(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
+}
+
+impl Pending {
+    fn transcript_changed(&mut self) -> bool {
+        let stamp = self.transcript.as_deref().and_then(file_stamp);
+        if stamp == self.stamp {
+            return false;
+        }
+        self.stamp = stamp;
+        true
+    }
 }
 
 impl Polls {
@@ -43,6 +79,7 @@ impl Polls {
             generation: 0,
             pending: Vec::new(),
             events,
+            probe_at: Instant::now() + TRANSCRIPT_PROBE,
         }
     }
 
@@ -57,6 +94,9 @@ impl Polls {
         if let Err(error) = self.watch(&path) {
             return Some((id, tools::error(error)));
         }
+        // Only re-read the transcript when its metadata changes during an open poll.
+        let transcript = panels.transcript_path(&run);
+        let stamp = transcript.as_deref().and_then(file_stamp);
         // Register before rereading so an atomic rename between the first read and wait is observed.
         match panels.snapshot(&run) {
             Ok(snapshot) if !snapshot.changed(&after) => {
@@ -66,6 +106,8 @@ impl Polls {
                     after,
                     path,
                     deadline: Instant::now() + WAIT,
+                    transcript,
+                    stamp,
                 });
                 None
             }
@@ -81,7 +123,11 @@ impl Polls {
             .iter()
             .map(|poll| poll.deadline)
             .min()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .map(|deadline| {
+                deadline
+                    .min(self.probe_at)
+                    .saturating_duration_since(Instant::now())
+            })
     }
 
     pub(crate) fn cancel(&mut self, id: &Value) {
@@ -101,12 +147,28 @@ impl Polls {
             (watcher.generation == change.generation).then_some(&change.path)
         });
         let now = Instant::now();
+        let probe = now >= self.probe_at;
+        if probe {
+            self.probe_at = now + TRANSCRIPT_PROBE;
+        }
         let mut completed = Vec::new();
         let mut index = 0;
-        while let Some(poll) = self.pending.get(index) {
-            if changed_path == Some(&poll.path) || poll.deadline <= now {
+        while let Some(poll) = self.pending.get_mut(index) {
+            if changed_path == Some(&poll.path)
+                || poll.deadline <= now
+                || (probe && poll.transcript_changed())
+            {
+                let snapshot = panels.snapshot(&poll.run);
+                if poll.deadline > now
+                    && snapshot
+                        .as_ref()
+                        .is_ok_and(|snapshot| !snapshot.changed(&poll.after))
+                {
+                    index += 1;
+                    continue;
+                }
                 let poll = self.pending.swap_remove(index);
-                let value = result(panels.snapshot(&poll.run), &poll.after);
+                let value = result(snapshot, &poll.after);
                 self.drop_if_idle(&poll.path);
                 completed.push((poll.id, value));
             } else {
@@ -129,9 +191,9 @@ impl Polls {
                 let relevant = event.map_or(true, |event| {
                     event.need_rescan()
                         || event.paths.iter().any(|path| {
-                            path.file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(|name| matches!(name, "viewer.json" | "workflow.html"))
+                            path.file_name().is_some_and(|name| {
+                                name == "viewer.json" || name == "workflow.html"
+                            })
                         })
                 });
                 if relevant

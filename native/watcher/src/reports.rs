@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::Status;
+use crate::model::{Status, Step};
 use crate::store::{
     ReadError, lock_file, private_dir, read_json, read_json_if_present, write_json,
 };
@@ -19,6 +20,66 @@ pub(crate) struct AgentReport {
     pub(crate) result: Option<String>,
     pub(crate) phase: Option<Status>,
     pub(crate) outcome: Option<Status>,
+}
+
+pub(crate) struct TerminalEvent {
+    status: Status,
+    initial_result: Option<String>,
+}
+
+impl TerminalEvent {
+    pub(crate) fn new(status: Status, step: &Step) -> Self {
+        Self {
+            status,
+            initial_result: step.result.clone(),
+        }
+    }
+
+    pub(crate) fn apply(&self, step: &mut Step, report: &AgentReport) -> bool {
+        let status = if self.status == Status::Completed {
+            report
+                .outcome
+                .filter(|outcome| outcome.terminal())
+                .unwrap_or(self.status)
+        } else {
+            self.status
+        };
+        let result = terminal_result(step, status, report)
+            .or_else(|| self.initial_result.as_deref().map(Cow::Borrowed));
+        let result_changed = result.as_deref() != step.result.as_deref();
+        let changed = step.status != status || result_changed;
+        step.status = status;
+        if result_changed {
+            step.result = result.map(Cow::into_owned);
+        }
+        changed
+    }
+}
+
+fn terminal_result<'a>(
+    step: &Step,
+    status: Status,
+    report: &'a AgentReport,
+) -> Option<Cow<'a, str>> {
+    if let Some(result) = report.result.as_deref().filter(|text| !text.is_empty()) {
+        return Some(Cow::Borrowed(result));
+    }
+    if status != Status::Cancelled {
+        return None;
+    }
+    let progress = report
+        .progress
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or(step.progress.as_deref().filter(|text| !text.is_empty()));
+    Some(progress.map_or(
+        Cow::Borrowed("작업 실행이 중단됐습니다."),
+        |progress| {
+            Cow::Owned(format!(
+                "작업 실행이 중단됐습니다.\n마지막 진행 보고\n{progress}"
+            ))
+        },
+    ))
 }
 
 pub(crate) fn report_agent(

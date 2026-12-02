@@ -62,6 +62,21 @@ pub(crate) struct Event<'a> {
     pub(crate) timestamp: Option<&'a RawValue>,
 }
 
+impl<'a> Event<'a> {
+    pub(crate) fn parse(record: &'a [u8]) -> Option<Self> {
+        match serde_json::from_slice(record) {
+            Ok(event) => Some(event),
+            Err(error) => {
+                eprintln!(
+                    "Skipping invalid Codex transcript record (column {}).",
+                    error.column()
+                );
+                None
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Payload<'a> {
     #[serde(rename = "type")]
@@ -96,28 +111,26 @@ impl Transcript {
         })
     }
 
-    pub(crate) fn next(&mut self) -> Result<Option<Event<'_>>> {
+    pub(crate) fn next_record(&mut self) -> Result<Option<&[u8]>> {
         if self.record.last() == Some(&b'\n') {
             self.record.clear();
         }
         self.reader.read_until(b'\n', &mut self.record)?;
-        if self.record.last() == Some(&b'\n') {
-            return Ok(Some(
-                serde_json::from_slice(&self.record).context("Parsing Codex transcript record")?,
-            ));
-        }
-        Ok(None)
+        Ok((self.record.last() == Some(&b'\n')).then_some(&self.record))
     }
 
     pub(crate) fn arm(&mut self) -> Result<String> {
         let mut turn = None;
-        while let Some(event) = self.next()? {
+        while let Some(record) = self.next_record()? {
+            let Some(event) =
+                Event::parse(record).filter(|event| event.kind == Some(EventKind::EventMsg))
+            else {
+                continue;
+            };
             let Some(payload) = event.payload else {
                 continue;
             };
-            if event.kind == Some(EventKind::EventMsg)
-                && payload.kind == Some(PayloadKind::TaskStarted)
-            {
+            if payload.kind == Some(PayloadKind::TaskStarted) {
                 turn = payload.turn_id.map(Cow::into_owned);
             } else if payload.turn_id.as_deref() == turn.as_deref()
                 && payload.kind.as_ref().is_some_and(PayloadKind::ends_turn)

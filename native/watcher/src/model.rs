@@ -191,7 +191,7 @@ impl Plan {
         Ok(workers)
     }
 
-    pub(crate) fn restore_history(&mut self, previous: Self) {
+    pub(crate) fn restore_history(&mut self, previous: Self, initialize_history: bool) {
         if previous.title != self.title {
             return;
         }
@@ -199,7 +199,10 @@ impl Plan {
             if step.name != old.name || step.attempt() < old.attempt() {
                 continue;
             }
-            step.history = Some(old.history.take().unwrap_or_default());
+            step.history = old
+                .history
+                .take()
+                .or_else(|| initialize_history.then(Vec::new));
             if step.attempt() > old.attempt() {
                 if let Some(previous) = old.terminal_attempt() {
                     step.remember(previous);
@@ -207,6 +210,42 @@ impl Plan {
             } else if step.status != Status::Pending {
                 step.assignee = step.assignee.take().or(old.assignee);
                 step.assignee_task = step.assignee_task.take().or(old.assignee_task);
+            }
+        }
+    }
+
+    pub(crate) fn check_live_revision(&self, previous: &Self) -> Result<()> {
+        let tracked = |plan: &Self| {
+            plan.steps
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.agent.is_some())
+                .map(|(index, step)| {
+                    (
+                        index,
+                        step.name.clone(),
+                        step.agent.clone(),
+                        step.retry_agents.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        ensure!(
+            self.title == previous.title && tracked(self) == tracked(previous),
+            "Keep the title and tracked stages in place while their agent watcher is running."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn keep_tracked_state(&mut self, previous: &Self) {
+        for (step, old) in self.steps.iter_mut().zip(&previous.steps) {
+            if old.agent.is_some() {
+                step.status = old.status;
+                step.attempt = old.attempt;
+                step.assignee.clone_from(&old.assignee);
+                step.assignee_task.clone_from(&old.assignee_task);
+                step.progress.clone_from(&old.progress);
+                step.result.clone_from(&old.result);
             }
         }
     }

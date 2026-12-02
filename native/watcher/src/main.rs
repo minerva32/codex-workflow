@@ -8,6 +8,7 @@ mod viewer;
 mod watch;
 
 use std::env;
+use std::fs::TryLockError;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -33,7 +34,7 @@ struct Args {
     #[arg(
         long,
         value_name = "PARENT_THREAD_ID",
-        help = "Publish a progress or result update to the parent WorkFlow."
+        help = "Save a progress or result update for the parent WorkFlow watcher."
     )]
     report_agent: Option<Uuid>,
 }
@@ -44,6 +45,14 @@ struct Prepared<'a> {
     url: &'a str,
     path: &'a Path,
     open_panel: bool,
+    publication: Publication,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Publication {
+    Applied,
+    Queued,
 }
 
 fn write_stdout(value: &impl Serialize) -> Result<()> {
@@ -83,7 +92,7 @@ fn main() -> Result<()> {
     plan.validate()?;
     let directory = root.join(thread.to_string());
     let template = render::template()?;
-    let store = Store::new(&directory, &template);
+    let mut store = Store::new(&directory, &template);
     let watch = if args.watch_agents {
         let workers = plan.worker_paths()?;
         let codex_home = env::var_os("CODEX_HOME")
@@ -96,9 +105,15 @@ fn main() -> Result<()> {
     };
 
     private_dir(&directory)?;
+    let revision_lock = store.revision_lock()?;
     let lock = lock_file(&directory.join("viewer.lock"))?;
-    lock.try_lock()
-        .context("This chat already has an active WorkFlow writer")?;
+    if let Err(error) = lock.try_lock() {
+        if matches!(error, TryLockError::WouldBlock) && watch.is_none() {
+            store.queue_revision(&plan)?;
+            return prepared(&directory, &store.html, Publication::Queued);
+        }
+        return Err(error).context("This chat already has an active WorkFlow watcher");
+    }
     let watch = watch
         .map(|(workers, sessions)| {
             Watch::start(workers, sessions, store.directory.join("agent-reports"))
@@ -106,15 +121,28 @@ fn main() -> Result<()> {
         .transpose()?;
     store.restore(&mut plan)?;
     store.publish(&plan)?;
-    let url = viewer::open(&directory, &store.html)?;
-    write_stdout(&Prepared {
-        url: &url,
-        path: &store.html,
-        open_panel: !viewer::panel_is_open(&directory)?,
-    })?;
+    store.clear_revision()?;
+    prepared(&directory, &store.html, Publication::Applied)?;
 
     if let Some(watch) = watch {
-        watch.run(&mut plan, &store)?;
+        drop(revision_lock);
+        let outcome = watch.run(&mut plan, &mut store);
+        let revision_lock = store.revision_lock()?;
+        store.apply_revision(&mut plan)?;
+        drop(lock);
+        drop(revision_lock);
+        return outcome;
     }
+    drop(lock);
     Ok(())
+}
+
+fn prepared(directory: &Path, html: &Path, publication: Publication) -> Result<()> {
+    let url = viewer::open(directory, html)?;
+    write_stdout(&Prepared {
+        url: &url,
+        path: html,
+        open_panel: !viewer::panel_is_open(directory)?,
+        publication,
+    })
 }

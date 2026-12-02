@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Persist a workflow snapshot and serve only that file to a local viewer."""
 
+from __future__ import annotations
+
 import argparse
 from contextlib import ExitStack
 import fcntl
@@ -27,6 +29,8 @@ AGENT_STATES = {"started": "in_progress", "completed": "completed", "failed": "f
                 "interrupted": "cancelled", "cancelled": "cancelled"}
 TERMINAL = {"completed", "failed", "blocked", "cancelled"}
 ACTIVE = {"in_progress", "verifying"}
+POLL_INTERVAL = .15
+RETRY_GRACE = .75
 
 
 def atomic_write(path, content):
@@ -235,6 +239,17 @@ def panel_is_open(directory):
     return False
 
 
+def decode_transcript_event(line: bytes) -> dict | None:
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        print("Skipping invalid Codex transcript record.", file=sys.stderr)
+        return None
+    if isinstance(event, dict) and event.get("type") == "event_msg" and isinstance(event.get("payload"), dict):
+        return event
+    return None
+
+
 def arm_transcript(file):
     turn = None
     while True:
@@ -243,11 +258,14 @@ def arm_transcript(file):
         if not line.endswith(b"\n"):
             file.seek(offset)
             break
-        event = json.loads(line)
-        payload = event.get("payload", {})
-        if event.get("type") == "event_msg" and payload.get("type") == "task_started":
-            turn = payload.get("turn_id")
-        elif payload.get("turn_id") == turn and payload.get("type") in {"task_complete", "turn_aborted"}:
+        event = decode_transcript_event(line)
+        if event is None:
+            continue
+        payload = event["payload"]
+        turn_id = payload.get("turn_id")
+        if payload.get("type") == "task_started":
+            turn = turn_id if isinstance(turn_id, str) else None
+        elif payload.get("type") in ("task_complete", "turn_aborted") and turn_id == turn:
             turn = None
     if not turn:
         raise ValueError("No active Codex turn was found in this chat's transcript.")
@@ -282,12 +300,17 @@ def agent_nickname(child, transcript, sessions):
 def track_agents(file, turn, steps, workers, publish, reports, transcript, sessions):
     accepted_threads = {}
     seen_children = set()
+    started_tasks = set()
+    terminal_events = {}
     report_cache = {}
     nickname_retry = {}
     stages = {id(step): step for step in workers.values()}
 
     def read_report(child):
-        path = reports / f"{child}.json"
+        try:
+            path = reports / f"{UUID(child)}.json"
+        except ValueError:
+            return {}
         try:
             stamp = path.stat().st_mtime_ns
             if report_cache.get(child, (None,))[0] != stamp:
@@ -296,11 +319,31 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             return {}
         return report_cache[child][1]
 
+    def refresh_terminal(step: dict, child: str) -> bool:
+        recorded_status, initial_result = terminal_events[child]
+        report = read_report(child)
+        status = report.get("outcome", recorded_status) if recorded_status == "completed" else recorded_status
+        result = report.get("result")
+        if not result and status == "cancelled":
+            last_progress = report.get("progress") or step.get("progress")
+            result = "작업 실행이 중단됐습니다."
+            if last_progress:
+                result += f"\n마지막 진행 보고\n{last_progress}"
+        result = result or initial_result
+        changed = step["status"] != status or step.get("result") != result
+        step["status"] = status
+        if result is None:
+            step.pop("result", None)
+        else:
+            step["result"] = result
+        return changed
+
     def refresh_reports():
         changed = False
         for key, child in accepted_threads.items():
             step = stages[key]
             if step["status"] not in ACTIVE:
+                changed |= refresh_terminal(step, child)
                 continue
             if child in nickname_retry and monotonic() >= nickname_retry[child]:
                 nickname = agent_nickname(child, transcript, sessions)
@@ -316,34 +359,55 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
                     step[field] = value
                     changed = True
         if changed:
+            settle_joins(steps)
             publish()
 
     deadline = monotonic() + 900
+    retry_deadline = None
     while monotonic() < deadline:
         offset = file.tell()
         line = file.readline()
         if not line.endswith(b"\n"):
             file.seek(offset)
             refresh_reports()
-            sleep(.15)
+            wait = POLL_INTERVAL
+            if all(step["status"] in TERMINAL for step in stages.values()):
+                if not any(stages[key]["status"] != "completed" and
+                           any(name not in started_tasks for name in stages[key].get("retry_agents", []))
+                           for key in accepted_threads):
+                    return
+                if retry_deadline is None:
+                    retry_deadline = monotonic() + RETRY_GRACE
+                remaining = retry_deadline - monotonic()
+                if remaining <= 0:
+                    return
+                wait = min(wait, remaining)
+            sleep(wait)
             continue
-        event = json.loads(line)
-        payload = event.get("payload", {})
-        if event.get("type") != "event_msg" or payload.get("turn_id") != turn:
+        event = decode_transcript_event(line)
+        if event is None:
             continue
-        if payload.get("type") in {"task_complete", "turn_aborted"}:
+        payload = event["payload"]
+        if payload.get("turn_id") != turn:
+            continue
+        if payload.get("type") in ("task_complete", "turn_aborted"):
+            refresh_reports()
             break
-        item = payload.get("item", {})
-        if payload.get("type") != "item_completed" or item.get("type") != "SubAgentActivity":
+        item = payload.get("item")
+        if payload.get("type") != "item_completed" or not isinstance(item, dict) or item.get("type") != "SubAgentActivity":
             continue
-        agent = item.get("agent_path")
-        status = AGENT_STATES.get(item.get("kind"))
-        child = item.get("agent_thread_id")
+        agent, child, kind = (item.get(field) for field in ("agent_path", "agent_thread_id", "kind"))
+        if not isinstance(agent, str) or not isinstance(child, str) or not isinstance(kind, str):
+            continue
+        status = AGENT_STATES.get(kind)
         if agent not in workers or not status or not child:
             continue
         step = workers[agent]
         key = id(step)
         if status == "in_progress" and step["status"] not in ACTIVE and child not in seen_children:
+            if previous := accepted_threads.get(key):
+                refresh_terminal(step, previous)
+                terminal_events.pop(previous, None)
             if step["status"] in TERMINAL:
                 remember_attempt(step, step)
                 step["attempt"] = step.get("attempt", 1) + 1
@@ -354,6 +418,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             accepted_threads[key] = child
             nickname = agent_nickname(child, transcript, sessions)
             step["assignee_task"] = agent.rsplit("/", 1)[-1]
+            started_tasks.add(step["assignee_task"])
             step["assignee"] = nickname or step["assignee_task"]
             if not nickname:
                 nickname_retry[child] = monotonic() + 1
@@ -364,22 +429,16 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
                 nickname = agent_nickname(child, transcript, sessions)
                 if nickname:
                     step["assignee"] = nickname
-            report = read_report(child)
-            if status == "completed":
-                status = report.get("outcome", status)
-            if report.get("result"):
-                step["result"] = report["result"]
-            elif status == "cancelled":
-                last_progress = report.get("progress") or step.get("progress")
-                step["result"] = "작업 실행이 중단됐습니다."
-                if last_progress:
-                    step["result"] += f"\n마지막 진행 보고\n{last_progress}"
+            terminal_events[child] = status, step.get("result")
+            refresh_terminal(step, child)
+            status = step["status"]
+        retry_deadline = None
         step["status"] = status
         settle_joins(steps)
         publish()
         print(json.dumps({"agent": agent, "status": status, "timestamp": event.get("timestamp")}), flush=True)
-        if all(step["status"] in TERMINAL for step in workers.values()):
-            return
+    if all(step["status"] in TERMINAL for step in stages.values()):
+        return
     for step in workers.values():
         if step["status"] not in TERMINAL:
             step["status"] = "blocked"
@@ -393,7 +452,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--watch-agents", action="store_true", help="Follow Codex subagent lifecycle events for this chat.")
-    parser.add_argument("--report-agent", type=UUID, metavar="PARENT_THREAD_ID", help="Publish this worker's concise progress or result to its tracked parent workflow.")
+    parser.add_argument("--report-agent", type=UUID, metavar="PARENT_THREAD_ID", help="Save a progress or result update for the parent WorkFlow watcher.")
     args = parser.parse_args()
     if args.serve:
         serve(args.serve)
@@ -457,7 +516,8 @@ def main():
             viewer["panelKey"] = panel_key
             atomic_write(viewer_state, json.dumps(viewer))
         print(json.dumps({"url": viewer["url"], "path": str(html),
-                          "openPanel": not panel_is_open(directory)}), flush=True)
+                          "openPanel": not panel_is_open(directory),
+                          "publication": "applied"}), flush=True)
         if args.watch_agents:
             track_agents(file, turn, plan["steps"], workers, publish,
                          directory / "agent-reports", transcript, sessions)

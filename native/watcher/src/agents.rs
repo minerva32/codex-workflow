@@ -9,13 +9,14 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use crate::model::{Plan, Status, Step};
-use crate::reports::{AgentReport, ReportCache};
+use crate::reports::{ReportCache, TerminalEvent};
 use crate::transcript::{Activity, AgentItem, ItemKind, Sessions};
 
 pub(crate) struct Agents {
     workers: HashMap<String, usize>,
     accepted: HashMap<usize, TrackedChild>,
     seen: HashSet<String>,
+    started_tasks: HashSet<String>,
     sessions: Sessions,
     reports: PathBuf,
 }
@@ -29,6 +30,7 @@ struct TrackedChild {
     id: String,
     retry_nickname: Option<Instant>,
     report: ReportCache,
+    terminal_event: Option<TerminalEvent>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +52,7 @@ impl Agents {
             reports,
             accepted: HashMap::new(),
             seen: HashSet::new(),
+            started_tasks: HashSet::new(),
         }
     }
 
@@ -78,8 +81,12 @@ impl Agents {
                 .rsplit('/')
                 .next()
                 .context("Missing agent task name")?;
+            if let Some(previous) = self.accepted.get_mut(&index) {
+                previous.refresh_terminal(step)?;
+            }
             let tracking = TrackedChild::start(step, &child, task, self)?;
             self.seen.insert(child.into_owned());
+            self.started_tasks.insert(task.to_owned());
             self.accepted.insert(index, tracking);
         } else if let Some(tracking) = self
             .accepted
@@ -91,7 +98,9 @@ impl Agents {
             {
                 step.assignee = Some(nickname);
             }
-            status = terminal_status(step, status, tracking.report.get()?);
+            tracking.terminal_event = Some(TerminalEvent::new(status, step));
+            tracking.refresh_terminal(step)?;
+            status = step.status;
         } else {
             return Ok(None);
         }
@@ -107,6 +116,7 @@ impl Agents {
         for (&index, tracking) in &mut self.accepted {
             let step = &mut plan.steps[index];
             if !step.status.active() {
+                changed |= tracking.refresh_terminal(step)?;
                 continue;
             }
             if tracking
@@ -142,6 +152,19 @@ impl Agents {
         self.workers
             .values()
             .all(|&index| plan.steps[index].status.terminal())
+    }
+
+    pub(crate) fn awaiting_retry(&self, plan: &Plan) -> bool {
+        self.accepted.keys().any(|&index| {
+            let step = &plan.steps[index];
+            step.status.terminal()
+                && step.status != Status::Completed
+                && step
+                    .retry_agents
+                    .iter()
+                    .flatten()
+                    .any(|task| !self.started_tasks.contains(task))
+        })
     }
 
     pub(crate) fn block_unresolved(&self, plan: &mut Plan) {
@@ -207,31 +230,14 @@ impl TrackedChild {
             id: child.to_owned(),
             retry_nickname,
             report: ReportCache::new(&agents.reports, child),
+            terminal_event: None,
         })
     }
-}
 
-fn terminal_status(step: &mut Step, status: Status, report: &AgentReport) -> Status {
-    let status = if status == Status::Completed {
-        report
-            .outcome
-            .filter(|outcome| outcome.terminal())
-            .unwrap_or(status)
-    } else {
-        status
-    };
-    if let Some(result) = report.result.as_ref().filter(|text| !text.is_empty()) {
-        step.result = Some(result.clone());
-    } else if status == Status::Cancelled {
-        let progress = report
-            .progress
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .or(step.progress.as_deref().filter(|text| !text.is_empty()));
-        step.result = Some(progress.map_or_else(
-            || "작업 실행이 중단됐습니다.".to_owned(),
-            |progress| format!("작업 실행이 중단됐습니다.\n마지막 진행 보고\n{progress}"),
-        ));
+    fn refresh_terminal(&mut self, step: &mut Step) -> Result<bool> {
+        let Some(event) = &self.terminal_event else {
+            return Ok(false);
+        };
+        Ok(event.apply(step, self.report.get()?))
     }
-    status
 }

@@ -8,8 +8,11 @@ use anyhow::{Result, bail};
 use crate::agents::{ActivityRecord, Agents};
 use crate::model::Plan;
 use crate::store::Store;
-use crate::transcript::{EventKind, PayloadKind, Sessions, Transcript};
+use crate::transcript::{Event, EventKind, PayloadKind, Sessions, Transcript};
 use crate::write_stdout;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const RETRY_GRACE: Duration = Duration::from_millis(750);
 
 pub(crate) struct Watch {
     agents: Agents,
@@ -32,14 +35,47 @@ impl Watch {
         })
     }
 
-    pub(crate) fn run(mut self, plan: &mut Plan, store: &Store<'_>) -> Result<()> {
+    pub(crate) fn run(mut self, plan: &mut Plan, store: &mut Store<'_>) -> Result<()> {
+        let outcome = self.follow(plan, store);
+        if outcome.is_err() {
+            self.agents.block_unresolved(plan);
+            plan.settle_joins();
+            store.publish(plan)?;
+        }
+        outcome
+    }
+
+    fn follow(&mut self, plan: &mut Plan, store: &mut Store<'_>) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(900);
+        let mut retry_deadline = None;
         while Instant::now() < deadline {
-            let Some(event) = self.transcript.next()? else {
+            if store.has_revision() {
+                let _lock = store.revision_lock()?;
+                store.apply_revision(plan)?;
+            }
+            let Some(record) = self.transcript.next_record()? else {
                 if self.agents.refresh_reports(plan)? {
+                    plan.settle_joins();
                     store.publish(plan)?;
                 }
-                thread::sleep(Duration::from_millis(150));
+                // Only decide to stop after consuming all complete records already on disk.
+                let wait = if self.agents.settled(plan) {
+                    if !self.agents.awaiting_retry(plan) {
+                        return Ok(());
+                    }
+                    let until = *retry_deadline.get_or_insert_with(|| Instant::now() + RETRY_GRACE);
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(());
+                    }
+                    POLL_INTERVAL.min(remaining)
+                } else {
+                    POLL_INTERVAL
+                };
+                thread::sleep(wait);
+                continue;
+            };
+            let Some(event) = Event::parse(record) else {
                 continue;
             };
             let Some(payload) = event.payload else {
@@ -51,6 +87,13 @@ impl Watch {
                 continue;
             }
             if payload.kind.as_ref().is_some_and(PayloadKind::ends_turn) {
+                if self.agents.refresh_reports(plan)? {
+                    plan.settle_joins();
+                    store.publish(plan)?;
+                }
+                if self.agents.settled(plan) {
+                    return Ok(());
+                }
                 break;
             }
             let Some(item) = payload
@@ -64,17 +107,15 @@ impl Watch {
                 timestamp: event.timestamp,
             };
             if let Some(event) = self.agents.apply(record, plan)? {
+                retry_deadline = None;
                 plan.settle_joins();
                 store.publish(plan)?;
                 write_stdout(&event)?;
-                if self.agents.settled(plan) {
-                    return Ok(());
-                }
             }
         }
-        self.agents.block_unresolved(plan);
-        plan.settle_joins();
-        store.publish(plan)?;
+        if self.agents.settled(plan) {
+            return Ok(());
+        }
         bail!(
             "The turn ended or monitoring expired before all tracked agents reported a terminal event."
         )

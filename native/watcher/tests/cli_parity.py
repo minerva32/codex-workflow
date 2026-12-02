@@ -62,7 +62,9 @@ def activity(kind: str, task: str, child: str, turn: str = TURN) -> bytes:
 def read_line(stdout: BinaryIO) -> Json:
     ready, _, _ = select.select([stdout], [], [], 10)
     assert ready, "Watcher did not emit a JSON response"
-    return json.loads(stdout.readline())
+    line = stdout.readline()
+    assert line, "Watcher exited before the expected JSON response"
+    return json.loads(line)
 
 
 def eventually(check: Callable[[], bool]) -> None:
@@ -165,6 +167,7 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert watcher.stdout is not None
         ready = read_line(watcher.stdout)
         assert ready["openPanel"] is True
+        assert ready["publication"] == "applied"
         assert ready["path"] == str(fixture.directory / "workflow.html")
         viewer_pid = fixture.viewer_pid(watcher.pid)
         cleanup.callback(os.kill, viewer_pid, signal.SIGTERM)
@@ -173,7 +176,7 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert UUID(viewer["panelKey"]).version == 4
         assert fixture.state()["steps"][0]["status"] == "pending"
         assert not select.select([watcher.stdout], [], [], 0.25)[0], "Partial lifecycle was consumed"
-        locked = fixture.command_run(payload=BASE_PLAN)
+        locked = fixture.command_run("--watch-agents", payload=BASE_PLAN)
         assert locked.returncode != 0
         assert "재시도" in http_check(ready["url"])
 
@@ -185,6 +188,31 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert fixture.state()["steps"][0]["assignee"] == "처음 <&>"
         fixture.report(CHILD, progress="trace", phase="verifying")
         eventually(lambda: fixture.state()["steps"][0]["status"] == "verifying")
+        if rust:
+            presence = fixture.directory / "panel-presence"
+            presence.mkdir()
+            (presence / str(CHILD)).touch()
+            revised = {**BASE_PLAN, "steps": [
+                *BASE_PLAN["steps"],
+                {"name": "추가 점검", "status": "pending", "after": [1]},
+            ]}
+            os.kill(watcher.pid, signal.SIGSTOP)
+            try:
+                edit = fixture.command_run(payload=revised)
+                assert edit.returncode == 0, edit.stderr.decode()
+                receipt = json.loads(edit.stdout)
+                assert receipt["publication"] == "queued" and receipt["openPanel"] is False
+                assert receipt["url"] == ready["url"]
+                assert len(fixture.state()["steps"]) == 3
+            finally:
+                os.kill(watcher.pid, signal.SIGCONT)
+            eventually(lambda: len(fixture.state()["steps"]) == 4)
+            assert fixture.state()["steps"][0]["status"] == "verifying"
+            assert fixture.state()["steps"][0]["progress"] == "trace"
+            assert "추가 점검" in http_check(ready["url"])
+            revert = fixture.command_run(payload=BASE_PLAN)
+            assert revert.returncode == 0, revert.stderr.decode()
+            eventually(lambda: len(fixture.state()["steps"]) == 3)
         fixture.report(CHILD, result="first failed", outcome="failed")
         fixture.append(activity("completed", "alpha", CHILD), activity("started", "retry", RETRY))
         assert read_line(watcher.stdout)["status"] == "failed"
@@ -226,7 +254,7 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         cleanup.pop_all()
         os.kill(viewer_pid, signal.SIGTERM)
         presence = fixture.directory / "panel-presence"
-        presence.mkdir()
+        presence.mkdir(exist_ok=True)
         (presence / "panel").touch()
         fixture.append(event("task_started", "abort"))
         next_plan = json.loads(json.dumps(BASE_PLAN))

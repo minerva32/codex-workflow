@@ -185,10 +185,16 @@ def render(plan, template):
 
 def serve(path):
     route = "/" + secrets.token_urlsafe(20) + "/workflow"
+    mobile_route = route + "?mobile=1"
+    mobile_poll = re.compile(re.escape(mobile_route) + r"&_wf=[0-9]{1,20}")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == route and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}":
+            port = self.server.server_port
+            host = self.headers.get("Host")
+            if host in (f"127.0.0.1:{port}", f"localhost:{port}") and (
+                self.path in (route, mobile_route) or mobile_poll.fullmatch(self.path)
+            ):
                 data = path.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -220,7 +226,7 @@ def serve(path):
 
 def viewer_is_reachable(viewer):
     try:
-        with urlopen(viewer["url"], timeout=1) as response:
+        with urlopen(viewer["url"] + "?mobile=1", timeout=1) as response:
             return response.status == 200
     except (KeyError, URLError, TimeoutError):
         return False
@@ -515,7 +521,9 @@ def main():
         if viewer.get("panelKey") != panel_key:
             viewer["panelKey"] = panel_key
             atomic_write(viewer_state, json.dumps(viewer))
-        print(json.dumps({"url": viewer["url"], "path": str(html),
+        url = viewer["url"]
+        mobile_url = url.replace("127.0.0.1", "localhost", 1) + "?mobile=1"
+        print(json.dumps({"url": url, "mobileUrl": mobile_url, "path": str(html),
                           "openPanel": not panel_is_open(directory),
                           "publication": "applied"}), flush=True)
         if args.watch_agents:

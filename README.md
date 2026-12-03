@@ -62,6 +62,14 @@ Start a new chat after installing. Ask Codex to use the `workflow-panel` skill o
 
 For LazyCodex `/ulw` runs, ask Codex to map WorkFlow to the plan's stages and use the reporting commands described in the [skill](skills/workflow-panel/SKILL.md).
 
+Install the optional Android ChatGPT Codex Remote skill alongside `workflow-panel` with this command.
+
+```sh
+cp -R skills/workflow-mobile "$HOME/.codex/skills/"
+```
+
+Ask Codex to follow WorkFlow from Android Remote. The [mobile skill](skills/workflow-mobile/SKILL.md) posts one link in the current chat when two workers are running. Tap the link to open ChatGPT's computer preview, then tap a stage to see its details. The graph refreshes while the preview stays open. Ask for a fresh link if the local viewer has expired. The two skills share the same watcher and snapshot.
+
 `npm run build` builds the native `workflow` and `workflow-mcp` executables for the current machine and places them in `workflow-dag/dist/` with the browser's `panel.js`. The skill launcher finds `workflow-native` next to `workflow.html`. The plugin launcher finds `workflow-mcp` next to `panel.js`. The installed native components run without Node.js or Python.
 
 For an installation without the native executables, run `npm run build:legacy` and copy the skill folder as shown above. The plugin launcher uses the bundled `server.mjs` with Node.js 22 or newer when `workflow-mcp` is absent. Set `WORKFLOW_USE_LEGACY=1` in the MCP server's environment to select that bundle when both builds are present. Without `workflow-native`, the skill launcher uses `workflow.py` with Python 3.9 or newer. Existing commands that invoke `workflow.py` directly continue to work.

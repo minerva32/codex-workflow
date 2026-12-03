@@ -143,14 +143,22 @@ class Fixture:
         path.write_bytes(encode({"type": "session_meta", "payload": {"agent_nickname": name}}))
 
 
-def http_check(url: str) -> str:
+def http_check(url: str, mobile_url: str | None = None) -> str:
     with urlopen(url, timeout=2) as response:
         assert response.status == 200
         assert response.headers["Cache-Control"] == "no-store"
         assert response.headers["Referrer-Policy"] == "no-referrer"
         assert response.headers["X-Content-Type-Options"] == "nosniff"
         html = response.read().decode()
-    for request in (Request(url, headers={"Host": "bad.example"}), Request(url + "/other")):
+    invalid = [Request(url, headers={"Host": "bad.example"}), Request(url + "/other")]
+    if mobile_url is not None:
+        assert mobile_url == url.replace("127.0.0.1", "localhost", 1) + "?mobile=1"
+        for endpoint in (mobile_url, mobile_url + "&_wf=1780000000000"):
+            with urlopen(endpoint, timeout=2) as response:
+                assert response.headers["Cache-Control"] == "no-store"
+                assert response.read().decode() == html
+        invalid.extend((Request(mobile_url + "&_wf=invalid"), Request(url + "?_wf=1")))
+    for request in invalid:
         try:
             with urlopen(request, timeout=2):
                 raise AssertionError("An unrelated route or host was accepted")
@@ -178,7 +186,7 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert not select.select([watcher.stdout], [], [], 0.25)[0], "Partial lifecycle was consumed"
         locked = fixture.command_run("--watch-agents", payload=BASE_PLAN)
         assert locked.returncode != 0
-        assert "재시도" in http_check(ready["url"])
+        assert "재시도" in http_check(ready["url"], ready["mobileUrl"])
 
         fixture.append(partial[-5:], activity("started", "retry", RETRY, "different-turn"),
                        activity("started", "invalid-name", RETRY), activity("completed", "retry", RETRY))

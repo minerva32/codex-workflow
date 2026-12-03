@@ -15,6 +15,8 @@ use uuid::Uuid;
 use crate::store::{read_json_if_present, write_json};
 use crate::write_stdout;
 
+const MOBILE_QUERY: &str = "?mobile=1";
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Viewer {
@@ -38,6 +40,23 @@ pub(crate) fn open(directory: &Path, html: &Path) -> Result<String> {
         write_json(&state_path, &viewer)?;
     }
     Ok(viewer.url)
+}
+
+pub(crate) fn mobile_url(url: &str) -> String {
+    format!(
+        "{}{MOBILE_QUERY}",
+        url.replacen("127.0.0.1", "localhost", 1)
+    )
+}
+
+fn matches_route(target: &str, route: &str) -> bool {
+    match target.strip_prefix(route) {
+        Some("" | MOBILE_QUERY) => true,
+        Some(query) => query.strip_prefix("?mobile=1&_wf=").is_some_and(|nonce| {
+            (1..=20).contains(&nonce.len()) && nonce.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        None => false,
+    }
 }
 
 fn start(html: &Path) -> Result<Viewer> {
@@ -89,7 +108,10 @@ fn is_reachable(url: &str) -> bool {
         let mut stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        write!(stream, "GET /{route} HTTP/1.0\r\nHost: {address}\r\n\r\n")?;
+        write!(
+            stream,
+            "GET /{route}{MOBILE_QUERY} HTTP/1.0\r\nHost: {address}\r\n\r\n"
+        )?;
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line)?;
         Ok(line.split_ascii_whitespace().nth(1) == Some("200"))
@@ -132,6 +154,7 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
         .to_ip()
         .context("Missing loopback address")?;
     let host = address.to_string();
+    let mobile_host = format!("localhost:{}", address.port());
     let url = format!("http://{host}{route}");
     write_stdout(&Viewer {
         url,
@@ -155,9 +178,11 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
             .iter()
             .find(|header| header.field.equiv("Host"));
         let response = if request.method() == &Method::Get
-            && request.url() == route
-            && request_host.is_some_and(|header| header.value.as_str() == host)
-        {
+            && matches_route(request.url(), &route)
+            && request_host.is_some_and(|header| {
+                let value = header.value.as_str();
+                value == host || value == mobile_host
+            }) {
             match fs::read(path) {
                 Ok(data) => headers
                     .iter()

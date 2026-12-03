@@ -765,8 +765,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
 }
 
 if (document.querySelector('.graph')) {
-  startWorkflowPanel(location.protocol === 'http:' ? async () => {
-    const response = await fetch(location.href, { cache: 'no-store' });
+  const snapshotUrl = new URL(location.href);
+  const mobilePreview = snapshotUrl.searchParams.get('mobile') === '1';
+  startWorkflowPanel(location.protocol === 'http:' || mobilePreview ? async () => {
+    // Codex Remote's preview relay caches responses by URL, even with no-store.
+    if (mobilePreview) snapshotUrl.searchParams.set('_wf', String(Date.now()));
+    const response = await fetch(snapshotUrl, { cache: 'no-store' });
     if (!response.ok) throw new Error(`Workflow snapshot unavailable (${response.status}).`);
     return response.text();
   } : undefined);

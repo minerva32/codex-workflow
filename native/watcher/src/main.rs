@@ -43,6 +43,7 @@ struct Args {
 #[serde(rename_all = "camelCase")]
 struct Prepared<'a> {
     url: &'a str,
+    mobile_url: String,
     path: &'a Path,
     open_panel: bool,
     publication: Publication,
@@ -141,6 +142,7 @@ fn prepared(directory: &Path, html: &Path, publication: Publication) -> Result<(
     let url = viewer::open(directory, html)?;
     write_stdout(&Prepared {
         url: &url,
+        mobile_url: viewer::mobile_url(&url),
         path: html,
         open_panel: !viewer::panel_is_open(directory)?,
         publication,

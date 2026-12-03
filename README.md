@@ -12,7 +12,8 @@ WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live 
 
 - Watch parallel subagents start, finish, or stop. Each worker node shows its recorded Codex task name. The details also show its nickname when available.
 - Click a node to read its progress, result, or blocker. Retries reuse the same node and preserve previous attempts in a collapsed section.
-- Follow the active wave with the crosshair or drag the graph background to look around. The panel follows the Codex theme.
+- Follow the active wave with the crosshair or drag the graph background to look around. When active stages are outside the viewport, use the arrow and count to jump to them. The panel follows the Codex theme.
+- Use the arrow keys to move between stages and waves, and Enter to open details. Hover over WorkFlow to see the version and MCP backend.
 - Keep one WorkFlow tab open across follow-ups in the same chat. The graph updates as new stages are prepared.
 
 [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/minerva32/codex-workflow/releases)
@@ -27,15 +28,15 @@ Download the `macos-arm64.tar.gz` package and `SHA256SUMS` from the [latest rele
 
 ```sh
 shasum -a 256 -c SHA256SUMS
-tar -xzf codex-workflow-v1.2.2-macos-arm64.tar.gz
-cd codex-workflow-v1.2.2
+tar -xzf codex-workflow-v1.2.3-macos-arm64.tar.gz
+cd codex-workflow-v1.2.3
 ```
 
-Use the filenames from the release you download, then continue to **Register WorkFlow** below.
+Use the filenames from the release you download, then continue to **Register the native build** below.
 
 ### Build from source
 
-Building from source requires the stable Rust toolchain with Cargo and Node.js 22 or newer with npm.
+Native source builds require Rust 1.91 or newer with Cargo and Node.js 22 or newer with npm.
 
 ```sh
 git clone https://github.com/minerva32/codex-workflow.git
@@ -44,7 +45,7 @@ npm ci
 npm run build
 ```
 
-### Register WorkFlow
+### Register the native build
 
 From the extracted package or the source checkout, run:
 
@@ -72,7 +73,20 @@ Ask Codex to follow WorkFlow from Android Remote. The [mobile skill](skills/work
 
 `npm run build` builds the native `workflow` and `workflow-mcp` executables for the current machine and places them in `workflow-dag/dist/` with the browser's `panel.js`. The skill launcher finds `workflow-native` next to `workflow.html`. The plugin launcher finds `workflow-mcp` next to `panel.js`. The installed native components run without Node.js or Python.
 
-For an installation without the native executables, run `npm run build:legacy` and copy the skill folder as shown above. The plugin launcher uses the bundled `server.mjs` with Node.js 22 or newer when `workflow-mcp` is absent. Set `WORKFLOW_USE_LEGACY=1` in the MCP server's environment to select that bundle when both builds are present. Without `workflow-native`, the skill launcher uses `workflow.py` with Python 3.9 or newer. Existing commands that invoke `workflow.py` directly continue to work.
+### Register the legacy build
+
+The legacy build requires Node.js 22 or newer with npm and Python 3.9 or newer. Run this from a fresh source checkout.
+
+```sh
+npm ci
+npm run build:legacy
+mkdir -p "$HOME/.codex/skills"
+cp -R skills/workflow-panel "$HOME/.codex/skills/"
+codex plugin marketplace add "$PWD"
+codex plugin add workflow-dag@local-workflow
+```
+
+If a native installation is already present, start Codex with `WORKFLOW_USE_LEGACY=1` in its environment to select both the Node.js MCP server and the Python watcher. Keep the legacy build's `server.mjs` available in the installed plugin. The MCP launcher looks for `node` on the Codex process's `PATH` and in the standard Homebrew locations for Apple Silicon and Intel Macs.
 
 ## Local data
 

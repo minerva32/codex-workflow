@@ -58,7 +58,8 @@ impl Panels {
         panel["panelId"] = json!(Uuid::new_v4().to_string());
         Ok(json!({
             "content": [{"type": "text", "text": "WorkFlow를 표시할 준비가 됐습니다."}],
-            "_meta": {"run": panel, "main": snapshot.main, "version": snapshot.version},
+            "_meta": {"run": panel, "main": snapshot.main, "version": snapshot.version,
+                "build": env!("CARGO_PKG_VERSION"), "backend": "Rust MCP"},
         }))
     }
 

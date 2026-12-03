@@ -1,0 +1,119 @@
+"""Register WorkFlow in a temporary Codex profile and exercise the installed components."""
+import argparse
+import json
+import os
+from pathlib import Path
+from select import select
+import shutil
+import signal
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+from uuid import uuid4
+
+
+def tool_message(number, method, params):
+    return {"jsonrpc": "2.0", "id": number, "method": method, "params": params}
+
+
+def read_mcp(plugin, env, thread, viewer_url):
+    manifest = json.loads((plugin / "mcp.json").read_text())
+    launcher = manifest["mcpServers"]["workflow_dag"]
+    requests = [
+        tool_message(1, "initialize", {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "WorkFlow install smoke", "version": "1"},
+        }),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        tool_message(2, "resources/read", {"uri": "ui://workflow-dag/panel.html"}),
+        tool_message(3, "tools/call", {"name": "open_workflow", "arguments": {
+            "threadId": thread, "viewerUrl": viewer_url,
+        }}),
+    ]
+    with subprocess.Popen(
+        [launcher["command"], *launcher["args"]], cwd=plugin, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as process:
+        results = {}
+        try:
+            for request in requests:
+                process.stdin.write(json.dumps(request) + "\n")
+                process.stdin.flush()
+                if "id" not in request:
+                    continue
+                assert select([process.stdout], [], [], 10)[0], "MCP response timed out"
+                response = json.loads(process.stdout.readline())
+                assert "error" not in response, response.get("error")
+                assert response["id"] == request["id"]
+                results[response["id"]] = response["result"]
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+    return results
+
+
+def smoke_test(source, profile, mode):
+    codex = profile / ".codex"
+    skills = codex / "skills"
+    thread = str(uuid4())
+    env = {**os.environ, "HOME": str(profile), "CODEX_HOME": str(codex), "CODEX_THREAD_ID": thread}
+    env.pop("WORKFLOW_USE_LEGACY", None)
+    if mode == "upgrade":
+        env["WORKFLOW_USE_LEGACY"] = "1"
+    for name in ("workflow-panel", "workflow-mobile"):
+        shutil.copytree(source / "skills" / name, skills / name)
+    scripts = skills / "workflow-panel/scripts"
+    if mode != "legacy":
+        shutil.copy2(source / "workflow-dag/dist/workflow", scripts / "workflow-native")
+
+    def codex_json(*args):
+        output = subprocess.check_output(["codex", "plugin", *args, "--json"], env=env, text=True, timeout=30)
+        return json.loads(output)
+
+    codex_json("marketplace", "add", str(source))
+    installed = codex_json("add", "workflow-dag@local-workflow")
+    plugin = Path(installed["installedPath"])
+    version = json.loads((plugin / ".codex-plugin/plugin.json").read_text())["version"]
+    assert version == installed["version"] == json.loads((plugin / "plugin.json").read_text())["version"]
+    assert (skills / "workflow-mobile/SKILL.md").is_file()
+    plan = {"title": "Package smoke", "steps": [{"name": "Installed stage", "status": "in_progress"}]}
+    prepared = subprocess.check_output(
+        [scripts / "workflow"], env=env, input=json.dumps(plan), text=True, timeout=10,
+    )
+    viewer = json.loads(prepared)
+    port = urlsplit(viewer["url"]).port
+    process_ids = subprocess.check_output(
+        ["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"], text=True,
+    ).split()
+    owned = []
+    try:
+        assert len(process_ids) == 1
+        command = subprocess.check_output(["ps", "-p", process_ids[0], "-o", "command="], text=True)
+        assert str(profile.resolve()) in command and "--serve" in command, "Unexpected viewer process"
+        owned.append(int(process_ids[0]))
+        assert ("workflow-native" if mode == "native" else "workflow.py") in command
+        with urlopen(viewer["mobileUrl"], timeout=3) as response:
+            assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+            assert "Installed stage" in response.read().decode()
+        results = read_mcp(plugin, env, thread, viewer["url"])
+        assert results[1]["serverInfo"]["version"] == version
+        resource = results[2]["contents"][0]["text"]
+        assert 'id="workflow-loading"' in resource and "startWorkflowPanel" in resource
+        view = results[3]["_meta"]
+        assert "Installed stage" in view["main"] and view["run"]["threadId"] == thread
+        assert view["build"] == version and view["backend"] == ("Rust MCP" if mode == "native" else "Node.js MCP")
+    finally:
+        for pid in owned:
+            os.kill(pid, signal.SIGTERM)
+    print(f"{mode}: {version} registered, {view['backend']} and watcher selected, App HTML and mobile snapshot read")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("native", "legacy", "upgrade"))
+    parser.add_argument("source", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="workflow-install-") as profile:
+        smoke_test(args.source.resolve(), Path(profile).resolve(), args.mode)

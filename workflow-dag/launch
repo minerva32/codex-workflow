@@ -7,10 +7,12 @@ if [ "${WORKFLOW_USE_LEGACY:-}" != 1 ] && [ -x "$dist/workflow-mcp" ]; then
 fi
 server="$dist/server.mjs"
 if [ ! -f "$server" ]; then
-  printf '%s\n' 'WorkFlow MCP is missing. Run npm run build before installing the plugin.' >&2
+  printf '%s\n' 'WorkFlow MCP is missing. Run npm run build or npm run build:legacy for the selected backend before installing the plugin.' >&2
   exit 1
 fi
-if [ -x /opt/homebrew/bin/node ]; then
-  exec /opt/homebrew/bin/node "$server"
-fi
-exec node "$server"
+if command -v node >/dev/null 2>&1; then exec node "$server"; fi
+for node in /opt/homebrew/bin/node /usr/local/bin/node; do
+  if [ -x "$node" ]; then exec "$node" "$server"; fi
+done
+printf '%s\n' 'WorkFlow legacy MCP needs Node.js 22 or newer on the Codex process PATH.' >&2
+exit 1

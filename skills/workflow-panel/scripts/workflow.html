@@ -46,9 +46,7 @@
     .icon { display: block; width: 1.125rem; height: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
     .motion-toggle[aria-pressed="false"] .resume-icon, .motion-toggle[aria-pressed="true"] .pause-icon { display: none; }
     .viewport { container-type: inline-size; margin-top: .8rem; max-block-size: max(10rem, calc(100dvh - 10.5rem)); overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
-    .active-stages { max-inline-size: 100%; margin-top: .65rem; padding: .25rem .45rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: var(--text); font: inherit; font-size: .82rem; }
-    .active-stages + .viewport { margin-top: .45rem; }
-    .active-stages[hidden] + .viewport { margin-top: .8rem; }
+    .active-stages { inline-size: 5.4rem; padding: .15rem .25rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: var(--muted); font: inherit; font-size: .75rem; font-variant-numeric: tabular-nums; cursor: pointer; }
     :root, .viewport { scrollbar-width: none; }
     ::-webkit-scrollbar { display: none; }
     .viewport.can-pan .graph { cursor: grab; }
@@ -95,7 +93,8 @@
       scroll-margin: .55rem;
       transition: background-color 180ms var(--ease-out), border-color 180ms var(--ease-out);
     }
-    .node-name { font-size: .88rem; line-height: 1.35; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
+    .node-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: .88rem; line-height: 1.35; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
+    @container (max-width: 23rem) { .node-name { -webkit-line-clamp: 3; } }
     .node:hover { border-color: var(--edge); }
     .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible, .active-stages:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .node:is(.in_progress, .verifying) { border-color: var(--accent); background: color-mix(in srgb, var(--selection) 48%, var(--card)); }
@@ -165,7 +164,7 @@
 <body>
 <!-- workflow -->
 <script>
-function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialVersion } = {}) {
+function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialVersion, buildLabel } = {}) {
   const svgNamespace = 'http://www.w3.org/2000/svg';
   const minimumZoom = .9;
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];
@@ -192,6 +191,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let selected;
   let edges = new Map();
   let edgeFrame;
+  let activeStagesFrame;
   let motionPaused = false;
   let following = true;
   let pan;
@@ -214,9 +214,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   function mount(preferredStep, previousEdges = []) {
     graphObserver.disconnect();
     main.querySelector('.theme-toggle')?.remove();
+    if (buildLabel) main.querySelector('.top p').title = buildLabel;
     main.querySelector('.top').after(connectionStatus);
     graph = main.querySelector('.graph');
-    graph.parentElement.before(activeStages);
+    main.querySelector('.graph-tools').prepend(activeStages);
     nodes = indexNodes(graph);
     edges = new Map();
     const svg = graph.querySelector('.edges');
@@ -605,6 +606,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   function drawEdges(previousNodes) {
     const viewport = graph.parentElement;
     viewport.classList.toggle('can-pan', viewport.scrollWidth > viewport.clientWidth);
+    scheduleActiveStages();
     const bounds = graph.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     const zoom = Number(graph.style.zoom) || 1;
@@ -701,6 +703,34 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
   }
 
+  function scheduleActiveStages() {
+    if (activeStagesFrame !== undefined) return;
+    activeStagesFrame = requestAnimationFrame(() => {
+      activeStagesFrame = undefined;
+      const viewport = graph.parentElement.getBoundingClientRect();
+      const active = [...nodes.values()].filter(isActive);
+      const outside = [0, 0, 0, 0];
+      for (const node of active) {
+        const bounds = node.getBoundingClientRect();
+        if (bounds.left < viewport.left - 1) outside[0]++;
+        if (bounds.right > viewport.right + 1) outside[1]++;
+        if (bounds.top < viewport.top - 1) outside[2]++;
+        if (bounds.bottom > viewport.bottom + 1) outside[3]++;
+      }
+      const visible = outside.some(Boolean);
+      const choices = visible ? active.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeName(node)}`]) : [];
+      const choiceKey = JSON.stringify([outside, choices]);
+      if (choiceKey !== activeChoices) {
+        const [left, right, above, below] = outside;
+        const hint = [left && `← ${left}`, right && `${right} →`, above && `↑ ${above}`, below && `${below} ↓`].filter(Boolean).join(' ');
+        activeStages.replaceChildren(new Option(hint, ''), ...choices.map(([id, label]) => new Option(label, id)));
+        activeChoices = choiceKey;
+      }
+      if (!visible && document.activeElement === activeStages) main.querySelector('.follow-toggle')?.focus({preventScroll: true});
+      activeStages.hidden = !visible;
+    });
+  }
+
   function followCurrentWork(preferred, move = true) {
     const viewport = graph.parentElement;
     const ordered = [...nodes.values()];
@@ -721,15 +751,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const fit = bounds ? Math.min(1, scale * (viewport.clientWidth - 20) / (bounds.right - bounds.left),
       scale * (viewport.clientHeight - 20) / (bounds.bottom - bounds.top)) : 1;
     const separated = fit < minimumZoom;
-    const choices = separated ? active.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeName(node)}`]) : [];
-    const choiceKey = JSON.stringify(choices);
-    if (choiceKey !== activeChoices) {
-      const placeholder = new Option(`진행 중인 작업 ${choices.length}개`, '');
-      activeStages.replaceChildren(placeholder, ...choices.map(([id, label]) => new Option(label, id)));
-      activeChoices = choiceKey;
-    }
-    if (!separated && document.activeElement === activeStages) main.querySelector('.follow-toggle')?.focus({preventScroll: true});
-    activeStages.hidden = !separated;
+    scheduleActiveStages();
     if (!canFollow) return;
 
     if (!separated && fit < 1) setGraphZoom(fit);
@@ -893,6 +915,27 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   }
   window.addEventListener('blur', endPan);
 
+  document.addEventListener('scroll', event => {
+    if (event.target === graph.parentElement) scheduleActiveStages();
+  }, {capture: true, passive: true});
+
+  document.addEventListener('keydown', event => {
+    if (!event.key.startsWith('Arrow') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const node = event.target.closest('.node');
+    if (!node || !graph.contains(node)) return;
+    const lane = node.closest('.lane');
+    const siblings = [...lane.querySelectorAll('.node')];
+    const index = siblings.indexOf(node);
+    const neighbor = event.key === 'ArrowLeft' ? lane.previousElementSibling : lane.nextElementSibling;
+    const adjacent = neighbor?.matches('.lane') ? [...neighbor.querySelectorAll('.node')] : [];
+    const target = event.key === 'ArrowUp' ? siblings[index - 1] : event.key === 'ArrowDown' ? siblings[index + 1]
+      : adjacent[Math.min(index, adjacent.length - 1)];
+    event.preventDefault();
+    if (!target) return;
+    target.focus({preventScroll: true});
+    scrollNodesIntoView([target]);
+  });
+
   activeStages.addEventListener('change', () => {
     const node = nodes.get(activeStages.value);
     activeStages.value = '';
@@ -900,6 +943,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     setFollowing(false);
     setGraphZoom(1);
     selectNode(node);
+    node.focus({preventScroll: true});
     scrollNodesIntoView([node]);
     scheduleEdges();
   });
@@ -984,7 +1028,7 @@ if (document.querySelector('.graph')) {
   startWorkflowPanel(location.protocol === 'http:' || mobilePreview ? async () => {
     // Codex Remote's preview relay caches responses by URL, even with no-store.
     if (mobilePreview) snapshotUrl.searchParams.set('_wf', String(Date.now()));
-    const response = await fetch(snapshotUrl, { cache: 'no-store' });
+    const response = await fetch(snapshotUrl, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
     if (!response.ok) throw new Error(`Workflow snapshot unavailable (${response.status}).`);
     return response.text();
   } : undefined);

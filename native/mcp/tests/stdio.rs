@@ -406,3 +406,179 @@ fn preserves_release_across_restart_and_accepts_a_large_observation() {
     let last: Value = serde_json::from_str(observations.lines().last().unwrap()).unwrap();
     assert_eq!(last["settled"].as_array().unwrap().len(), 500);
 }
+
+#[test]
+fn clears_unauthored_steering_overlay_after_work_while_keeping_stale_authored_plan_steered() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    let directory = client.directory.join("../../sessions/2026/12/01");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join(format!("rollout-{}.jsonl", support::THREAD));
+    let started = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let planned = started + chrono::Duration::seconds(1);
+    let steered = started + chrono::Duration::seconds(2);
+    let resumed = started + chrono::Duration::seconds(3);
+    let steered_again = started + chrono::Duration::seconds(4);
+    let resumed_again = started + chrono::Duration::seconds(5);
+    let revised_at = started + chrono::Duration::seconds(6);
+    let evt = |when: chrono::DateTime<chrono::Utc>, payload| {
+        json!({"type":"event_msg","timestamp":when.to_rfc3339(),"payload":payload}).to_string()
+    };
+    let msg = |id| json!({"type":"item_completed","turn_id":"follow-up","item":{"type":"UserMessage","id":id,"client_id":id}});
+    let read = |client: &mut Client| {
+        client.tool("read_workflow_snapshot", observe(run, None))["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    use std::io::Write as _;
+    let mut handle = fs::File::create(&log).unwrap();
+    writeln!(
+        handle,
+        "{}\n{}\n{}",
+        evt(
+            started,
+            json!({"type":"task_started","turn_id":"follow-up"})
+        ),
+        evt(started, msg("first")),
+        evt(steered, msg("steering"))
+    )
+    .unwrap();
+    let during_steer = read(&mut client);
+    assert!(during_steer.contains("추가 요청 검토 중"));
+    assert!(during_steer.contains("추가 요청을 확인하고 있습니다."));
+
+    writeln!(
+        handle,
+        "{}",
+        evt(
+            resumed,
+            json!({
+                "type":"item_completed","turn_id":"follow-up","item":{
+                    "type":"McpToolCall","status":"completed","server":"codex_app",
+                    "tool":"update_running_summary","arguments":{"labels":["후속 작업 진행"]}
+                }
+            })
+        )
+    )
+    .unwrap();
+    let after_summary = read(&mut client);
+    assert!(after_summary.contains("후속 작업 진행"));
+    assert!(!after_summary.contains("추가 요청 검토 중"));
+    assert!(!after_summary.contains("추가 요청을 확인하고 있습니다."));
+    assert!(after_summary.contains("현재 요청의 작업을 진행하고 있습니다."));
+
+    writeln!(handle, "{}", evt(steered_again, msg("steering-2"))).unwrap();
+    let during_second_steer = read(&mut client);
+    assert!(during_second_steer.contains("추가 요청 검토 중"));
+    assert!(during_second_steer.contains("추가 요청을 확인하고 있습니다."));
+
+    writeln!(
+        handle,
+        "{}",
+        evt(
+            resumed_again,
+            json!({"type":"item_completed","turn_id":"follow-up","item":{"type":"CommandExecution"}})
+        )
+    )
+    .unwrap();
+    let after_command = read(&mut client);
+    assert!(!after_command.contains("추가 요청 검토 중"));
+    assert!(!after_command.contains("추가 요청을 확인하고 있습니다."));
+    assert!(after_command.contains("현재 요청의 작업을 진행하고 있습니다."));
+
+    let graph = |time: chrono::DateTime<chrono::Utc>, phase| {
+        format!(
+            "<main>\n  <!-- WorkFlow plan: {} -->\n<header class=\"top\"><p>WorkFlow</p><span>진행 중</span></header><h1>{phase}</h1></main>",
+            time.timestamp_nanos_opt().unwrap()
+        )
+    };
+    let board = client.directory.join("workflow.html");
+    atomic_write(&board, &graph(planned, "이전 계획"));
+    let stale_authored = read(&mut client);
+    assert!(stale_authored.contains("이전 계획"));
+    assert!(stale_authored.contains("추가 요청 검토 중"));
+
+    let revised = graph(revised_at, "수정 반영 계획");
+    atomic_write(&board, &revised);
+    assert_eq!(read(&mut client), revised);
+}
+
+#[test]
+fn wakes_waiting_reads_within_one_second_when_initial_transcript_is_created() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    let version = &opened["_meta"]["version"];
+    let arguments = observe(run, Some(version));
+    let read = json!({"name": "read_workflow_snapshot", "arguments": arguments});
+    let first = client.request("tools/call", read.clone());
+    let second = client.request("tools/call", read);
+    assert_eq!(client.rpc("ping", json!({})), json!({}));
+
+    let sessions = client.directory.join("../../sessions");
+    let day = sessions.join("2026/12/03");
+    let transcript = day.join(format!("rollout-{}.jsonl", support::THREAD));
+    let started = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let line = json!({
+        "type":"event_msg",
+        "timestamp":started.to_rfc3339(),
+        "payload":{"type":"task_started","turn_id":"initial-absent-dir"}
+    })
+    .to_string();
+
+    let created = Instant::now();
+    fs::create_dir_all(&day).unwrap();
+    fs::write(&transcript, format!("{line}\n")).unwrap();
+    let mut responses = [
+        client.output.recv_timeout(Duration::from_secs(1)).unwrap(),
+        client.output.recv_timeout(Duration::from_secs(1)).unwrap(),
+    ];
+    assert!(
+        created.elapsed() < Duration::from_secs(1),
+        "initial transcript creation with new sessions dir should wake polls within 1s"
+    );
+    responses.sort_by_key(|response| response["id"].as_u64().unwrap());
+    for (response, id) in responses.iter().zip([first, second]) {
+        assert_eq!(response["id"], id);
+        let main = response["result"]["structuredContent"]["main"]
+            .as_str()
+            .unwrap();
+        assert!(main.contains("class=\"node in_progress\""));
+        assert_ne!(&response["result"]["structuredContent"]["version"], version);
+    }
+
+    fs::remove_file(&transcript).unwrap();
+    let history = sessions.join("2025/01/01");
+    fs::create_dir_all(&history).unwrap();
+    fs::write(
+        history.join("rollout-00000000-0000-0000-0000-000000000000.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    client.restart();
+    let reopened = client.open(URL);
+    let run = &reopened["_meta"]["run"];
+    let version = &reopened["_meta"]["version"];
+    let pending = client.request(
+        "tools/call",
+        json!({"name": "read_workflow_snapshot", "arguments": observe(run, Some(version))}),
+    );
+    assert_eq!(client.rpc("ping", json!({})), json!({}));
+
+    let created = Instant::now();
+    fs::write(&transcript, format!("{line}\n")).unwrap();
+    let reply = client.output.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(
+        created.elapsed() < Duration::from_secs(1),
+        "initial transcript creation in existing sessions dir should wake poll within 1s"
+    );
+    assert_eq!(reply["id"], pending);
+    assert!(
+        reply["result"]["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .contains("class=\"node in_progress\"")
+    );
+}

@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "workflow-watcher"
-version = "0.1.0"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "base64",

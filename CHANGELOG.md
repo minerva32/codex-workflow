@@ -4,17 +4,23 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ## Unreleased
 
+## [1.2.3] · 2026-12-03
+
 ### Desktop
 
 - Animate running stage outlines and carry completion color from the finished stage into its outgoing arrows. Start a blue outline only when the successor begins running.
+- Limit long card titles to two or three lines and keep the full title in stage details. Use arrow keys to move between nodes and jump directly to active stages outside the viewport.
+- Detect the first session transcript during an open MCP poll and clear the steering review when work resumes on a turn awaiting its first detailed plan.
 
 ### Mobile
 
 - Open a live WorkFlow graph from the same Android Codex Remote chat. The separate mobile skill posts the preview link when two tracked workers are running.
+- Recover live updates after a stalled HTTP response while preserving the last confirmed graph.
 
 ### Shared
 
 - Bound connection handling and request read time in the Python fallback viewer so a stalled request cannot block the viewer indefinitely.
+- Ship and test matching Apple Silicon release assets, clarify native and legacy installation, and display the active MCP version and backend on the WorkFlow label.
 
 ## [1.2.2] · 2026-12-02
 
@@ -48,6 +54,7 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 - Show a horizontal live graph with waves, subagent lifecycle updates, stage details, and retry history.
 - Follow active work automatically and support manual panning, an animation pause control, and the Codex theme.
 
+[1.2.3]: https://github.com/minerva32/codex-workflow/releases/tag/v1.2.3
 [1.2.2]: https://github.com/minerva32/codex-workflow/releases/tag/v1.2.2
 [1.2.0]: https://github.com/minerva32/codex-workflow/releases/tag/v1.2.0
 [1.1.1]: https://github.com/minerva32/codex-workflow/tree/62383b25b33c98890b6a7f6219e2337b766aebdf

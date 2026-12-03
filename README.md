@@ -6,9 +6,9 @@ WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live 
 
 > Audit this TypeScript API client before release. Delegate API contracts, error handling, test coverage, performance, packaging, and documentation to six subagents. Start independent checks in parallel, retry only a failed check, and finish with a release recommendation.
 
-![WorkFlow replay showing six audit tasks, a packaging failure and retry, and the final release recommendation](docs/assets/workflow-demo.gif)
+![WorkFlow replay showing six audit tasks, completion strokes flowing into downstream stages, and a packaging retry](docs/assets/workflow-demo.gif)
 
-*Sample workload replayed in the WorkFlow renderer with English demo labels.*
+*English demo replay in the WorkFlow desktop renderer. Green completion strokes flow into outgoing arrows. A successor gains a moving outline when it starts.*
 
 - Watch parallel subagents start, finish, or stop. Each worker node shows its recorded Codex task name. The details also show its nickname when available.
 - Click a node to read its progress, result, or blocker. Retries reuse the same node and preserve previous attempts in a collapsed section.

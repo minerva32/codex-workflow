@@ -122,6 +122,18 @@
     .edge .tip { offset-distance: 100%; }
     .edge .flow { display: none; stroke-width: 1.3; }
     .edge.running .flow { display: block; }
+    .workflow-pc-motion .node:is(.in_progress, .verifying, .completed) { border-color: transparent; }
+    .workflow-outline-layer { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; fill: none; }
+    .workflow-outline-layer path { stroke-linecap: round; stroke-linejoin: round; }
+    .workflow-outline-dash {
+      stroke: var(--accent); stroke-width: 1.6;
+      animation: workflow-outline-flow var(--dash-time) linear infinite;
+    }
+    .workflow-outline-layer.paused .workflow-outline-dash { animation-play-state: paused; }
+    .workflow-outline-done { stroke: var(--success); stroke-width: 2; stroke-dasharray: 1 1; }
+    .workflow-outline-reveal { stroke: white; stroke-width: 4; stroke-dasharray: 1 1; }
+    .edge.workflow-transfer .settled-line { stroke-dasharray: 1 1; }
+    @keyframes workflow-outline-flow { to { stroke-dashoffset: var(--dash-distance); } }
     .detail { margin-top: .7rem; padding: .8rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
     .detail h2 { font-size: .98rem; overflow-wrap: anywhere; }
     .detail-assignee { margin-top: .28rem; color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
@@ -309,6 +321,192 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
   }
 
+  const completionWrap = 520;
+  const completionTravel = 530;
+  const nextWrap = 420;
+  let motionGraph;
+  let motionLayer;
+  let motionClipId = 0;
+  let statusFrame;
+  let motionPausedAt;
+  let statusPausedTime = 0;
+  const motionNodes = new Map();
+  const desktopMotion = () => continuous && !document.documentElement.hasAttribute('data-workflow-inline');
+  const edgeTransfers = new Map();
+
+  function svgPart(parent, tag, attributes = {}) {
+    const part = document.createElementNS(svgNamespace, tag);
+    for (const [name, value] of Object.entries(attributes)) part.setAttribute(name, value);
+    parent.append(part);
+    return part;
+  }
+
+  function motionOutline(id) {
+    const group = svgPart(motionLayer, 'g', {'data-outline-step': id});
+    const maskId = 'workflow-status-clip-' + (++motionClipId);
+    const mask = svgPart(group, 'mask', {id: maskId, maskUnits: 'userSpaceOnUse', x: '0%', y: '0%', width: '100%', height: '100%'});
+    const halves = (parent, name) => ['top', 'bottom'].map(side =>
+      svgPart(parent, 'path', {class: name, 'data-side': side, pathLength: '1'}));
+    return {
+      group, maskId, reveal: halves(mask, 'workflow-outline-reveal'),
+      dash: svgPart(group, 'path', {class: 'workflow-outline-dash'}),
+      solid: halves(group, 'workflow-outline-done'),
+    };
+  }
+
+  function motionFraction(now, start, duration) {
+    return Math.max(0, Math.min(1, (now - start) / duration));
+  }
+
+  function statusTime() {
+    return (motionPausedAt ?? performance.now()) - statusPausedTime;
+  }
+
+  function paintTrace(path, amount) {
+    path.style.visibility = amount > 0 ? '' : 'hidden';
+    path.style.strokeDashoffset = String(1 - amount);
+  }
+
+  function placeOutline(record, box, bounds, zoom) {
+    const x = (box.left - bounds.left) / zoom + .65;
+    const y = (box.top - bounds.top) / zoom + .65;
+    const right = (box.right - bounds.left) / zoom - .65;
+    const bottom = (box.bottom - bounds.top) / zoom - .65;
+    const r = Math.min(7, (right - x) / 2, (bottom - y) / 2);
+    const mid = (y + bottom) / 2;
+    const start = `M ${x} ${mid}`;
+    const upper = `${start} V ${y + r} Q ${x} ${y} ${x + r} ${y} H ${right - r} Q ${right} ${y} ${right} ${y + r} V ${mid}`;
+    const lower = `${start} V ${bottom - r} Q ${x} ${bottom} ${x + r} ${bottom} H ${right - r} Q ${right} ${bottom} ${right} ${bottom - r} V ${mid}`;
+    const loop = `${upper} V ${bottom - r} Q ${right} ${bottom} ${right - r} ${bottom} H ${x + r} Q ${x} ${bottom} ${x} ${bottom - r} Z`;
+    if (record.dash.getAttribute('d') !== loop) {
+      record.dash.setAttribute('d', loop);
+      const length = record.dash.getTotalLength();
+      const period = length / Math.max(1, Math.round(length / 10));
+      record.dash.style.strokeDasharray = `${period * .56} ${period * .44}`;
+      record.dash.style.setProperty('--dash-distance', `${-period}px`);
+      record.dash.style.setProperty('--dash-time', `${period * 25}ms`);
+      for (const pair of [record.solid, record.reveal]) {
+        pair[0].setAttribute('d', upper);
+        pair[1].setAttribute('d', lower);
+      }
+    }
+  }
+
+  function collectStatusMotion(bounds, zoom) {
+    const available = desktopMotion();
+    graph.classList.toggle('workflow-pc-motion', available);
+    if (!available) {
+      stopStatusMotion();
+      return;
+    }
+    if (motionGraph !== graph) {
+      stopStatusMotion();
+      motionGraph = graph;
+      motionLayer = svgPart(graph, 'svg', {class: 'workflow-outline-layer', 'aria-hidden': 'true'});
+    }
+    setAttribute(motionLayer, 'viewBox', `0 0 ${bounds.width / zoom} ${bounds.height / zoom}`);
+    motionLayer.classList.toggle('paused', !motionEnabled());
+    const now = statusTime();
+    const current = new Map();
+    for (const [id, node] of nodes) {
+      const state = isActive(node) ? 'active' : node.classList.contains('completed') ? 'completed' : 'other';
+      const key = JSON.stringify([node.dataset.attempt, nodeName(node), node.dataset.wave, node.dataset.after]);
+      const previous = motionNodes.get(id);
+      const sameStage = previous?.key === key;
+      const record = sameStage ? previous : {key, node};
+      if (!sameStage) previous?.group?.remove();
+      if (record.state !== state) {
+        record.completedAt = state === 'completed' && record.state === 'active' && motionEnabled() ? now : undefined;
+        record.startedAt = state === 'active' && previous && motionEnabled() ? now : undefined;
+        record.state = state;
+      }
+      if (state !== 'other') {
+        if (!record.group) Object.assign(record, motionOutline(id));
+        placeOutline(record, node.getBoundingClientRect(), bounds, zoom);
+      } else if (record.group) {
+        record.group.remove();
+        record.group = undefined;
+      }
+      record.node = node;
+      current.set(id, record);
+    }
+    for (const [id, record] of motionNodes) if (!current.has(id)) record.group?.remove();
+    motionNodes.clear();
+    for (const [id, record] of current) motionNodes.set(id, record);
+    for (const record of motionNodes.values()) {
+      if (record.startedAt !== undefined && !record.handoffAt) {
+        for (const dependency of dependencies(record.node)) {
+          const from = motionNodes.get(dependency);
+          if (from?.completedAt !== undefined) {
+            const arrival = from.completedAt + completionWrap + completionTravel;
+            if (arrival > now) record.handoffAt = Math.max(record.handoffAt || 0, arrival);
+          }
+        }
+      }
+      if (record.state !== 'active') record.handoffAt = undefined;
+    }
+    edgeTransfers.clear();
+  }
+
+  function stopStatusMotion() {
+    if (statusFrame !== undefined) cancelAnimationFrame(statusFrame);
+    statusFrame = undefined;
+    motionLayer?.remove();
+    motionLayer = undefined;
+    motionGraph = undefined;
+    motionNodes.clear();
+    edgeTransfers.clear();
+  }
+
+  function settleStatusMotion() {
+    if (statusFrame !== undefined) cancelAnimationFrame(statusFrame);
+    statusFrame = undefined;
+    if (!motionLayer) return;
+    if (motionPaused) motionPausedAt ??= performance.now();
+    else if (motionPausedAt !== undefined) {
+      statusPausedTime += performance.now() - motionPausedAt;
+      motionPausedAt = undefined;
+    }
+    motionLayer.classList.toggle('paused', !motionEnabled());
+    if (reduceMotion.matches) for (const record of motionNodes.values()) {
+      record.completedAt = record.startedAt = record.handoffAt = undefined;
+    }
+    function paint(now) {
+      statusFrame = undefined;
+      let again = false;
+      for (const record of motionNodes.values()) {
+        if (!record.group) continue;
+        const wrapping = record.completedAt !== undefined;
+        const progress = wrapping ? motionFraction(now, record.completedAt, completionWrap) : 1;
+        const done = record.state === 'completed';
+        for (const path of record.solid) paintTrace(path, done ? progress : 0);
+        const revealAt = record.handoffAt ?? record.startedAt;
+        const reveal = revealAt === undefined ? 1 : motionFraction(now, revealAt, nextWrap);
+        const blueVisible = done ? wrapping && progress < 1 : reveal > 0;
+        record.dash.style.visibility = blueVisible ? '' : 'hidden';
+        record.dash.style.animationPlayState = blueVisible ? '' : 'paused';
+        if (!done && reveal < 1) {
+          setAttribute(record.dash, 'mask', `url(#${record.maskId})`);
+          for (const path of record.reveal) paintTrace(path, reveal);
+          again = true;
+        } else if (record.dash.hasAttribute('mask')) record.dash.removeAttribute('mask');
+        again ||= wrapping && progress < 1;
+      }
+      for (const [edge, origin] of edgeTransfers) {
+        const start = origin.completedAt;
+        const amount = start === undefined ? 1 : motionFraction(now, start + completionWrap, completionTravel);
+        const line = edge.querySelector('.settled-line');
+        paintTrace(line, amount);
+        const tip = edge.querySelector('.tip');
+        tip.style.opacity = String(Math.max(0, (amount - .90) / .10));
+        again ||= amount < 1;
+      }
+      if (again && motionEnabled()) statusFrame = requestAnimationFrame(() => paint(statusTime()));
+    }
+    paint(statusTime());
+  }
+
+
   function edgeFor(svg, from, to) {
     const key = from + ':' + to;
     if (edges.has(key)) return edges.get(key);
@@ -370,16 +568,29 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   function drawEdge(svg, sourceId, id, node, connector, previousNode) {
     const edge = edgeFor(svg, sourceId, id);
     const source = nodes.get(sourceId);
-    const running = isActive(node);
+    const transfer = desktopMotion() && Boolean(source?.classList.contains('completed'));
+    edge.classList.toggle('workflow-transfer', transfer);
+    const line = edge.querySelector('.settled-line');
+    if (transfer) {
+      setAttribute(line, 'pathLength', '1');
+      const origin = motionNodes.get(sourceId);
+      if (origin) edgeTransfers.set(edge, origin);
+    } else if (line.hasAttribute('pathLength')) {
+      line.removeAttribute('pathLength');
+      line.style.removeProperty('visibility');
+      line.style.removeProperty('stroke-dashoffset');
+      edge.querySelector('.tip').style.removeProperty('opacity');
+    }
+    const running = isActive(node) && !transfer;
     const entering = running && (edge.dataset.attempt === undefined
       ? previousNode && (!isActive(previousNode) || previousNode.dataset.attempt !== node.dataset.attempt)
       : !edge.classList.contains('running') || edge.dataset.attempt !== node.dataset.attempt);
     if (edge.dataset.attempt !== node.dataset.attempt) edge.dataset.attempt = node.dataset.attempt;
     edge.classList.toggle('lead', !source);
-    edge.classList.toggle('waiting', node.classList.contains('pending'));
+    edge.classList.toggle('waiting', node.classList.contains('pending') && !transfer);
     edge.classList.toggle('connected', selected === node || selected === source);
     edge.classList.toggle('running', running);
-    edge.classList.toggle('completed', node.classList.contains('completed') && (!source || source.classList.contains('completed')));
+    edge.classList.toggle('completed', transfer || node.classList.contains('completed') && (!source || source.classList.contains('completed')));
     positionDashes(edge, connector, entering);
   }
 
@@ -400,6 +611,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const height = bounds.height / zoom;
     const svg = graph.querySelector('.edges');
     setAttribute(svg, 'viewBox', `0 0 ${bounds.width / zoom} ${height}`);
+    collectStatusMotion(bounds, zoom);
     const rects = new Map([...nodes].map(([id, node]) => {
       const rect = node.parentElement.getBoundingClientRect();
       return [id, {
@@ -441,6 +653,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         drawEdge(svg, sourceId, id, node, `${connector.replace(/\s+/g, ' ')} H ${x2}`, previousNodes?.get(id));
       });
     }
+    settleStatusMotion();
   }
 
   function revealNodes() {
@@ -549,6 +762,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     for (const part of graph.querySelectorAll('.tip, .flow')) {
       for (const animation of part.getAnimations()) motionPaused ? animation.pause() : animation.play();
     }
+    settleStatusMotion();
   }
 
   function updateGraph(next) {

@@ -4,6 +4,10 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ## Unreleased
 
+### Desktop
+
+- Animate running stage outlines and carry completion color from the finished stage into its outgoing arrows. Start a blue outline only when the successor begins running.
+
 ### Mobile
 
 - Open a live WorkFlow graph from the same Android Codex Remote chat. The separate mobile skill posts the preview link when two tracked workers are running.

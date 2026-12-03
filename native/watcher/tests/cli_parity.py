@@ -8,16 +8,20 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import fcntl
 from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import select
 import signal
+from socket import timeout as SocketTimeout
 import subprocess
 import sys
 import tempfile
 from time import perf_counter, sleep
 from typing import BinaryIO, Union
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import UUID
@@ -158,6 +162,12 @@ def http_check(url: str, mobile_url: str | None = None) -> str:
                 assert response.headers["Cache-Control"] == "no-store"
                 assert response.read().decode() == html
         invalid.extend((Request(mobile_url + "&_wf=invalid"), Request(url + "?_wf=1")))
+        def read_viewer(endpoint: str) -> str:
+            with urlopen(endpoint, timeout=2) as response:
+                return response.read().decode()
+
+        with ThreadPoolExecutor(max_workers=4) as clients:
+            assert list(clients.map(read_viewer, (url, mobile_url) * 2)) == [html] * 4
     for request in invalid:
         try:
             with urlopen(request, timeout=2):
@@ -165,6 +175,51 @@ def http_check(url: str, mobile_url: str | None = None) -> str:
         except HTTPError as error:
             assert error.code == 404
     return html
+
+
+def python_viewer_request_limits() -> None:
+    viewer = run_path(PYTHON[1])
+    reader_type = viewer["ViewerRequestReader"]
+    connection = Mock()
+    connection.recv_into.return_value = 1
+    deadline = viewer["VIEWER_REQUEST_TIMEOUT"]
+    clock = Mock(side_effect=[0, deadline / 4, deadline / 2, deadline])
+    with patch.dict(reader_type.readinto.__globals__, {"monotonic": clock}):
+        with reader_type(connection) as reader:
+            buffer = bytearray(2)
+            assert reader.readinto(buffer) == 1
+            assert reader.readinto(buffer) == 1
+            assert [entry.args[0] for entry in connection.settimeout.call_args_list] == [
+                deadline * .75, deadline * .5,
+            ]
+            try:
+                reader.readinto(buffer)
+            except SocketTimeout:
+                assert connection.recv_into.call_count == 2
+            else:
+                raise AssertionError("An expired read budget reached the socket")
+
+    limit = viewer["VIEWER_MAX_CONNECTIONS"]
+    client = ("127.0.0.1", 10000)
+    accepted = [Mock() for _ in range(limit)]
+    overflow = Mock()
+    with viewer["ViewerServer"](("127.0.0.1", 0), BaseHTTPRequestHandler) as server:
+        with (
+            patch.object(ThreadingHTTPServer, "process_request") as launch,
+            patch.object(ThreadingHTTPServer, "process_request_thread"),
+            patch.object(server, "shutdown_request") as close,
+        ):
+            for conn in accepted:
+                server.process_request(conn, client)
+            assert launch.call_count == limit
+            server.process_request(overflow, client)
+            close.assert_called_once_with(overflow)
+            assert launch.call_count == limit
+            server.process_request_thread(accepted[0], client)
+            server.process_request(overflow, client)
+            launch.assert_called_with(overflow, client)
+            for conn in (*accepted[1:], overflow):
+                server.process_request_thread(conn, client)
 
 
 def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
@@ -306,6 +361,7 @@ def main(argv: Sequence[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     options = parser.parse_args(argv)
+    python_viewer_request_limits()
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         python = exercise(Fixture(base / "python", PYTHON), rust=False)

@@ -7,16 +7,21 @@ import argparse
 from contextlib import ExitStack
 import fcntl
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BufferedReader, RawIOBase
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+from socket import socket
+from socket import timeout as SocketTimeout
 import subprocess
 import sys
 import tempfile
+from threading import BoundedSemaphore
 from time import monotonic, sleep, time
+from typing import Final
 from urllib.error import URLError
 from urllib.request import urlopen
 from uuid import UUID, uuid4
@@ -31,6 +36,8 @@ TERMINAL = {"completed", "failed", "blocked", "cancelled"}
 ACTIVE = {"in_progress", "verifying"}
 POLL_INTERVAL = .15
 RETRY_GRACE = .75
+VIEWER_REQUEST_TIMEOUT: Final = 3.0
+VIEWER_MAX_CONNECTIONS: Final = 8
 
 
 def atomic_write(path, content):
@@ -183,13 +190,66 @@ def render(plan, template):
 </main>''')
 
 
-def serve(path):
+class ViewerRequestReader(RawIOBase):
+    """Apply one read budget across the request line and all headers."""
+
+    def __init__(self, connection: socket) -> None:
+        super().__init__()
+        self.connection = connection
+        self.deadline = monotonic() + VIEWER_REQUEST_TIMEOUT
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise SocketTimeout("WorkFlow request read deadline expired")
+        self.connection.settimeout(remaining)
+        return self.connection.recv_into(buffer)
+
+
+class ViewerServer(ThreadingHTTPServer):
+    """Bound the number of connections the local viewer handles at once."""
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(address, handler)
+        self.connection_slots = BoundedSemaphore(VIEWER_MAX_CONNECTIONS)
+
+    def process_request(self, request: socket, client_address: tuple[str, int]) -> None:
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        started = False
+        try:
+            super().process_request(request, client_address)
+            started = True
+        finally:
+            if not started:
+                self.connection_slots.release()
+
+    def process_request_thread(self, request: socket, client_address: tuple[str, int]) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+
+def serve(path: Path) -> None:
     route = "/" + secrets.token_urlsafe(20) + "/workflow"
     mobile_route = route + "?mobile=1"
     mobile_poll = re.compile(re.escape(mobile_route) + r"&_wf=[0-9]{1,20}")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = VIEWER_REQUEST_TIMEOUT
+
+        def setup(self) -> None:
+            super().setup()
+            self.rfile.close()
+            self.rfile = BufferedReader(ViewerRequestReader(self.connection))
+
         def do_GET(self):
+            self.connection.settimeout(VIEWER_REQUEST_TIMEOUT)
             port = self.server.server_port
             host = self.headers.get("Host")
             if host in (f"127.0.0.1:{port}", f"localhost:{port}") and (
@@ -210,7 +270,7 @@ def serve(path):
         def log_message(self, *_):
             pass
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    with ViewerServer(("127.0.0.1", 0), Handler) as server:
         server.timeout = 900
         server.stop = False
 

@@ -1,6 +1,6 @@
 {
   "name": "workflow-dag",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Show the existing local Codex workflow DAG in an MCP App tab.",
   "mcpServers": "./mcp.json",
   "interface": {"displayName": "WorkFlow", "shortDescription": "Local live workflow DAG", "longDescription": "View the current Codex workflow and follow subagent progress.", "category": "Developer Tools", "capabilities": ["Interactive"]}

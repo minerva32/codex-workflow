@@ -2,7 +2,7 @@
 set -eu
 
 scripts=$(dirname "$0")
-if [ -x "$scripts/workflow-native" ]; then
+if [ "${WORKFLOW_USE_LEGACY:-}" != 1 ] && [ -x "$scripts/workflow-native" ]; then
   exec "$scripts/workflow-native" "$@"
 fi
 exec python3 "$scripts/workflow.py" "$@"

@@ -1,6 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
+import manifest from "../workflow-dag/.codex-plugin/plugin.json" with { type: "json" };
 
-const app = new App({ name: "WorkFlow", version: "1.2.2" }, {}, { autoResize: false });
+const app = new App({ name: "WorkFlow", version: manifest.version }, {}, { autoResize: false });
 const maxObservedStages = 500;
 let activeMount;
 
@@ -56,6 +57,7 @@ app.ontoolresult = async (result) => {
   const mountedRun = { ...run, panelId: mountPanelId(run.panelId) };
   const controller = new AbortController();
   activeMount = { run: mountedRun, controller };
+  const { backend, build } = result._meta;
   placeholder.replaceWith(initial);
   globalThis.startWorkflowPanel(async (after) => {
     const selection = document.querySelector(".node[aria-pressed='true']");
@@ -80,7 +82,8 @@ app.ontoolresult = async (result) => {
       throw new Error("Workflow snapshot unavailable.");
     }
     return content;
-  }, { continuous: true, signal: controller.signal, initialVersion: result._meta?.version });
+  }, { continuous: true, signal: controller.signal, initialVersion: result._meta.version,
+    buildLabel: [`WorkFlow ${build ?? manifest.version}`, backend].filter(Boolean).join(" · ") });
 };
 
 app.connect().then(() => applyTheme(app.getHostContext())).catch(() => {

@@ -1,0 +1,45 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macOS ARM64 package
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Install build and smoke-test tools
+        run: |
+          npm ci
+          npm install --global @openai/codex@0.173.0
+      - name: Test native MCP and package the release
+        run: |
+          cargo test --locked --manifest-path native/mcp/Cargo.toml
+          sh scripts/package-macos.sh "$RUNNER_TEMP/workflow"
+          (cd "$RUNNER_TEMP/workflow" && shasum -a 256 -c SHA256SUMS && tar -xzf ./*-macos-arm64.tar.gz)
+          python3 scripts/smoke-install.py native "$RUNNER_TEMP"/workflow/codex-workflow-v*/
+      - name: Test native and Python watcher parity
+        run: python3 native/watcher/tests/cli_parity.py "$PWD/workflow-dag/dist/workflow"
+      - name: Test legacy installation and forced fallback
+        run: |
+          npm run build:legacy
+          legacy="$RUNNER_TEMP/workflow-legacy"
+          mkdir -p "$legacy/workflow-dag/dist"
+          cp -R .agents skills "$legacy/"
+          cp -R workflow-dag/.codex-plugin "$legacy/workflow-dag/"
+          cp workflow-dag/launch workflow-dag/mcp.json workflow-dag/plugin.json "$legacy/workflow-dag/"
+          cp workflow-dag/dist/panel.js workflow-dag/dist/server.mjs "$legacy/workflow-dag/dist/"
+          python3 scripts/smoke-install.py legacy "$legacy"
+          python3 scripts/smoke-install.py upgrade "$PWD"

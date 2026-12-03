@@ -8,10 +8,11 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
+import manifest from "../workflow-dag/.codex-plugin/plugin.json" with { type: "json" };
 
 const home = join(homedir(), ".codex");
 const uiUri = "ui://workflow-dag/panel.html";
-const server = new McpServer({ name: "workflow_dag", version: "1.2.2" });
+const server = new McpServer({ name: "workflow_dag", version: manifest.version });
 const watchedRun = z.object({
   threadId: z.uuid(),
   viewerUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/[A-Za-z0-9_-]{27}\/workflow$/),
@@ -115,7 +116,9 @@ registerAppTool(server, "open_workflow", {
   const { path, viewer } = await readViewer(run);
   const main = await readMain(path);
   const panel = { ...run, panelKey: viewer.panelKey, panelId: randomUUID() };
-  return { content: [{ type: "text", text: "WorkFlow를 표시할 준비가 됐습니다." }], _meta: { run: panel, main, version: snapshotVersion(main) } };
+  return { content: [{ type: "text", text: "WorkFlow를 표시할 준비가 됐습니다." }], _meta: {
+    run: panel, main, version: snapshotVersion(main), build: manifest.version, backend: "Node.js MCP",
+  } };
 });
 
 registerAppTool(server, "read_workflow_snapshot", {

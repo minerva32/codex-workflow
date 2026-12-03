@@ -164,7 +164,7 @@
 <body>
 <!-- workflow -->
 <script>
-function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialVersion } = {}) {
+function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialVersion, buildLabel } = {}) {
   const svgNamespace = 'http://www.w3.org/2000/svg';
   const minimumZoom = .9;
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];
@@ -214,6 +214,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   function mount(preferredStep, previousEdges = []) {
     graphObserver.disconnect();
     main.querySelector('.theme-toggle')?.remove();
+    if (buildLabel) main.querySelector('.top p').title = buildLabel;
     main.querySelector('.top').after(connectionStatus);
     graph = main.querySelector('.graph');
     main.querySelector('.graph-tools').prepend(activeStages);

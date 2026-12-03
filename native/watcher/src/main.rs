@@ -23,7 +23,7 @@ use crate::transcript::Sessions;
 use crate::watch::Watch;
 
 #[derive(Parser)]
-#[command(about = "Persist and serve a local WorkFlow snapshot.")]
+#[command(version, about = "Persist and serve a local WorkFlow snapshot.")]
 struct Args {
     #[arg(long, hide = true)]
     serve: Option<PathBuf>,

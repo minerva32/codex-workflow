@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
@@ -62,7 +62,13 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 impl Pending {
-    fn transcript_changed(&mut self) -> bool {
+    fn transcript_changed(&mut self, panels: &Panels, missing: &mut HashSet<String>) -> bool {
+        if self.transcript.is_none() && !missing.contains(&self.run.thread_id) {
+            self.transcript = panels.transcript_path(&self.run);
+            if self.transcript.is_none() {
+                missing.insert(self.run.thread_id.clone());
+            }
+        }
         let stamp = self.transcript.as_deref().and_then(file_stamp);
         if stamp == self.stamp {
             return false;
@@ -94,7 +100,7 @@ impl Polls {
         if let Err(error) = self.watch(&path) {
             return Some((id, tools::error(error)));
         }
-        // Only re-read the transcript when its metadata changes during an open poll.
+        // Probe for attachment or metadata changes during an open poll.
         let transcript = panels.transcript_path(&run);
         let stamp = transcript.as_deref().and_then(file_stamp);
         // Register before rereading so an atomic rename between the first read and wait is observed.
@@ -152,11 +158,12 @@ impl Polls {
             self.probe_at = now + TRANSCRIPT_PROBE;
         }
         let mut completed = Vec::new();
+        let mut missing = HashSet::new();
         let mut index = 0;
         while let Some(poll) = self.pending.get_mut(index) {
             if changed_path == Some(&poll.path)
                 || poll.deadline <= now
-                || (probe && poll.transcript_changed())
+                || (probe && poll.transcript_changed(panels, &mut missing))
             {
                 let snapshot = panels.snapshot(&poll.run);
                 if poll.deadline > now

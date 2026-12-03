@@ -61,7 +61,7 @@ impl Turns {
         if turn.state != State::Running {
             return settle_authored(main, turn.state);
         }
-        if turn.state == State::Running && turn.steered_at.is_some_and(|when| when > revision) {
+        if turn.steering.at().is_some_and(|when| when > revision) {
             return Some(main.replacen(
                 "</span></header>",
                 " · 추가 요청 검토 중</span></header>",
@@ -173,7 +173,7 @@ impl Cursor {
                     started: started.into(),
                     state: State::Running,
                     last_request: None,
-                    steered_at: None,
+                    steering: Steering::None,
                     work_label: None,
                 });
             }
@@ -236,8 +236,37 @@ struct Turn {
     started: SystemTime,
     state: State,
     last_request: Option<String>,
-    steered_at: Option<SystemTime>,
+    steering: Steering,
     work_label: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Steering {
+    None,
+    Reviewing(SystemTime),
+    Resumed(SystemTime),
+}
+
+impl Steering {
+    const fn at(self) -> Option<SystemTime> {
+        match self {
+            Self::None => None,
+            Self::Reviewing(at) | Self::Resumed(at) => Some(at),
+        }
+    }
+
+    const fn is_reviewing(self) -> bool {
+        match self {
+            Self::Reviewing(_) => true,
+            Self::None | Self::Resumed(_) => false,
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Self::Reviewing(at) = *self {
+            *self = Self::Resumed(at);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -257,11 +286,13 @@ impl Turn {
                 if self.last_request.as_deref() == Some(id) {
                     return;
                 }
-                if self.last_request.is_some() {
-                    self.steered_at = timestamp
+                if self.last_request.is_some()
+                    && let Some(at) = timestamp
                         .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
                         .map(SystemTime::from)
-                        .or(self.steered_at);
+                        .or_else(|| self.steering.at())
+                {
+                    self.steering = Steering::Reviewing(at);
                 }
                 self.last_request = Some(id.to_owned());
             }
@@ -280,12 +311,14 @@ impl Turn {
                     let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !label.is_empty() {
                         self.work_label = Some(label.chars().take(80).collect());
+                        self.steering.resume();
                     }
                 }
             }
             "CommandExecution" | "McpToolCall" | "FileChange" | "SubAgentActivity" => {
                 self.work_label
                     .get_or_insert_with(|| "작업 진행".to_owned());
+                self.steering.resume();
             }
             _ => {}
         }
@@ -307,7 +340,7 @@ impl Turn {
         let mut progress = format!("{completed} / {complete} 완료");
         if self.state == State::Running {
             progress = format!("1개 실행 중 · {progress}");
-            if self.steered_at.is_some() {
+            if self.steering.is_reviewing() {
                 progress.push_str(" · 추가 요청 검토 중");
             }
         }
@@ -325,7 +358,7 @@ impl Turn {
                     _ if self.state == State::Cancelled => {
                         ("cancelled", "중단", "", "채팅 실행이 중단됐습니다.")
                     }
-                    _ if self.steered_at.is_some() => (
+                    _ if self.steering.is_reviewing() => (
                         "in_progress",
                         "진행 중",
                         "추가 요청을 확인하고 있습니다.",

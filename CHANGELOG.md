@@ -12,6 +12,10 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 - Open a live WorkFlow graph from the same Android Codex Remote chat. The separate mobile skill posts the preview link when two tracked workers are running.
 
+### Shared
+
+- Bound connection handling and request read time in the Python fallback viewer so a stalled request cannot block the viewer indefinitely.
+
 ## [1.2.2] · 2026-12-02
 
 - Reconcile unfinished stages when a Codex turn ends or is interrupted. Distinguish consecutive short turns and refresh the live view promptly when the session log changes or is replaced.

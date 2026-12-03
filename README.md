@@ -36,7 +36,7 @@ Use the filenames from the release you download, then continue to **Register the
 
 ### Build from source
 
-Native source builds require Rust 1.89 or newer with Cargo and Node.js 22 or newer with npm.
+Native source builds require Rust 1.91 or newer with Cargo and Node.js 22 or newer with npm.
 
 ```sh
 git clone https://github.com/minerva32/codex-workflow.git

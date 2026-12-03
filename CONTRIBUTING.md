@@ -1,6 +1,6 @@
 # Contributing to WorkFlow
 
-Use `main` as the integration branch. Create a short-lived branch and a separate Git worktree from `origin/main` for each change:
+Use `main` as the integration branch. Create a short-lived branch and a separate Git worktree from `origin/main` for each change.
 
 | Branch | Scope | Verify before merging |
 | --- | --- | --- |

@@ -4,6 +4,10 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ## Unreleased
 
+### Desktop
+
+- Expand the graph in wide desktop views, with larger cards and room for more waves.
+
 ## [1.2.3] · 2026-12-03
 
 ### Desktop

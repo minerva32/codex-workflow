@@ -1,5 +1,7 @@
 mod agents;
 mod model;
+#[path = "../../panel_open.rs"]
+mod panel_open;
 mod render;
 mod reports;
 mod store;
@@ -144,7 +146,7 @@ fn prepared(directory: &Path, html: &Path, publication: Publication) -> Result<(
         url: &url,
         mobile_url: viewer::mobile_url(&url),
         path: html,
-        open_panel: !viewer::panel_is_open(directory)?,
+        open_panel: !panel_open::opened(directory)?,
         publication,
     })
 }

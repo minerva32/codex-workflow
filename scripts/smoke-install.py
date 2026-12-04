@@ -20,6 +20,7 @@ def tool_message(number, method, params):
 def read_mcp(plugin, env, thread, viewer_url):
     manifest = json.loads((plugin / "mcp.json").read_text())
     launcher = manifest["mcpServers"]["workflow_dag"]
+    args = {"threadId": thread, "viewerUrl": viewer_url}
     requests = [
         tool_message(1, "initialize", {
             "protocolVersion": "2025-11-25",
@@ -28,9 +29,9 @@ def read_mcp(plugin, env, thread, viewer_url):
         }),
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         tool_message(2, "resources/read", {"uri": "ui://workflow-dag/panel.html"}),
-        tool_message(3, "tools/call", {"name": "open_workflow", "arguments": {
-            "threadId": thread, "viewerUrl": viewer_url,
-        }}),
+        tool_message(3, "tools/call", {"name": "open_workflow", "arguments": args}),
+        tool_message(4, "tools/call", {"name": "open_workflow", "arguments": args}),
+        tool_message(5, "tools/call", {"name": "open_workflow", "arguments": {**args, "reopen": True}}),
     ]
     with subprocess.Popen(
         [launcher["command"], *launcher["args"]], cwd=plugin, env=env,
@@ -83,6 +84,7 @@ def smoke_test(source, profile, mode):
         [scripts / "workflow"], env=env, input=json.dumps(plan), text=True, timeout=10,
     )
     viewer = json.loads(prepared)
+    assert viewer["openPanel"] is True
     port = urlsplit(viewer["url"]).port
     process_ids = subprocess.check_output(
         ["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"], text=True,
@@ -104,6 +106,12 @@ def smoke_test(source, profile, mode):
         view = results[3]["_meta"]
         assert "Installed stage" in view["main"] and view["run"]["threadId"] == thread
         assert view["build"] == version and view["backend"] == ("Rust MCP" if mode == "native" else "Node.js MCP")
+        assert results[4]["isError"] and "_meta" not in results[4], results[4]
+        assert results[5]["_meta"]["run"]["panelId"] != view["run"]["panelId"]
+        updated = json.loads(subprocess.check_output(
+            [scripts / "workflow"], env=env, input=json.dumps(plan), text=True, timeout=10,
+        ))
+        assert updated["openPanel"] is False
     finally:
         for pid in owned:
             os.kill(pid, signal.SIGTERM)

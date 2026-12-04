@@ -254,7 +254,9 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         if rust:
             presence = fixture.directory / "panel-presence"
             presence.mkdir()
-            (presence / str(CHILD)).touch()
+            old_lease = presence / str(CHILD)
+            old_lease.touch()
+            os.utime(old_lease, (1, 1))
             revised = {**BASE_PLAN, "steps": [
                 *BASE_PLAN["steps"],
                 {"name": "추가 점검", "status": "pending", "after": [1]},
@@ -313,12 +315,12 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         if rust:
             concurrent_reports(fixture)
 
-        # A stale URL prepares a new viewer while an existing panel lease keeps the tab open.
+        # A stale URL prepares a new viewer without re-opening a previously closed tab.
         cleanup.pop_all()
         os.kill(viewer_pid, signal.SIGTERM)
-        presence = fixture.directory / "panel-presence"
-        presence.mkdir(exist_ok=True)
-        (presence / "panel").touch()
+        (fixture.directory / "desktop-opened").unlink(missing_ok=True)
+        (fixture.directory / "panel-presence" / str(CHILD)).unlink(missing_ok=True)
+        (fixture.directory / "app-events.jsonl").write_text('{"mode":"fullscreen"}\n')
         fixture.append(event("task_started", "abort"))
         next_plan = json.loads(json.dumps(BASE_PLAN))
         next_plan["steps"][0]["attempt"] = 3

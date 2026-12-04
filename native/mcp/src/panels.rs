@@ -47,10 +47,18 @@ impl Panels {
         self.turns.transcript_path(&run.thread_id)
     }
 
-    pub(crate) fn open(&self, run: &Run) -> io::Result<Value> {
+    pub(crate) fn open(&self, run: &Run, reopen: bool) -> io::Result<Value> {
         let path = self.directory(run);
         let viewer = read_viewer(&path, run)?;
         let snapshot = self.current_main(&path, &run.thread_id)?;
+        if (!reopen && crate::panel_open::opened(&path)?)
+            || (!crate::panel_open::remember(&path)? && !reopen)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "This chat's WorkFlow tab has already been opened. Use reopen: true only if the user asks.",
+            ));
+        }
         let mut panel = json!({"threadId": run.thread_id, "viewerUrl": run.viewer_url});
         if let Some(key) = viewer.get("panelKey") {
             panel["panelKey"] = key.clone();

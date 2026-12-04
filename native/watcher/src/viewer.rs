@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -117,31 +117,6 @@ fn is_reachable(url: &str) -> bool {
         Ok(line.split_ascii_whitespace().nth(1) == Some("200"))
     };
     matches!(connect(), Ok(true))
-}
-
-pub(crate) fn panel_is_open(directory: &Path) -> Result<bool> {
-    let leases = match fs::read_dir(directory.join("panel-presence")) {
-        Ok(leases) => leases,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    let deadline = SystemTime::now() - Duration::from_secs(90);
-    for lease in leases {
-        let path = lease?.path();
-        match fs::metadata(&path) {
-            Ok(metadata) if metadata.modified()? >= deadline => return Ok(true),
-            Ok(_) => {
-                if let Err(error) = fs::remove_file(path)
-                    && error.kind() != ErrorKind::NotFound
-                {
-                    return Err(error.into());
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(false)
 }
 
 pub(crate) fn serve(path: &Path) -> Result<()> {

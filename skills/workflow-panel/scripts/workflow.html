@@ -67,6 +67,23 @@
       padding: 1rem var(--graph-end) 1.8rem var(--graph-start);
     }
     @container (max-width: 40rem) { .graph { --visible-waves: 2; } }
+    @media (min-width: 64rem) {
+      :root[data-workflow-app]:not([data-workflow-inline]) {
+        main { max-width: none; padding-inline: clamp(1.25rem, 2.7vw, 3.5rem); }
+        .graph {
+          --wave-width: clamp(14rem, calc((100cqi - var(--graph-start) - var(--graph-end) - (var(--visible-waves) - 1) * var(--wave-gap)) / var(--visible-waves)), 24rem);
+          grid-template-columns: repeat(var(--waves), var(--wave-width));
+          justify-content: safe center;
+          min-block-size: min(48dvh, 35rem);
+        }
+        .node { min-height: 4.2rem; }
+        .node-name { font-size: .94rem; }
+        .detail { max-inline-size: 64rem; margin-inline: auto; }
+        @container (min-width: 72rem) { .graph { --visible-waves: 4; } }
+        @container (min-width: 92rem) { .graph { --visible-waves: 5; } }
+        @container (min-width: 114rem) { .graph { --visible-waves: 6; } }
+      }
+    }
     .lane { display: flex; flex-direction: column; gap: .55rem; min-width: 0; padding: .45rem; border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: var(--radius); background: color-mix(in srgb, var(--card) 24%, transparent); }
     .lane h2 { color: var(--muted); font-size: .68rem; line-height: 1.4; font-weight: 600; white-space: nowrap; }
     .lane:has(.in_progress, .verifying) h2 { color: var(--accent); }
@@ -165,6 +182,7 @@
 <!-- workflow -->
 <script>
 function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialVersion, buildLabel } = {}) {
+  document.documentElement.toggleAttribute('data-workflow-app', continuous);
   const svgNamespace = 'http://www.w3.org/2000/svg';
   const minimumZoom = .9;
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];

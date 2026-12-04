@@ -137,7 +137,9 @@
     .edge :is(.tip, .flow) { offset-path: var(--route); transform-origin: 0 0; transform-box: view-box; }
     .edge .tip { offset-distance: 100%; }
     .edge .flow { display: none; stroke-width: 1.3; }
-    .edge.running .flow { display: block; }
+    .edge:is(.running, .completing) .flow { display: block; stroke: var(--accent); }
+    .edge.completing .tip { stroke: var(--accent); }
+    .edge.completing .settled-line { stroke: var(--success); stroke-width: 1.45; stroke-dasharray: 1 1; }
     .workflow-pc-motion .node:is(.in_progress, .verifying, .completed) { border-color: transparent; }
     .workflow-outline-layer { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; fill: none; }
     .workflow-outline-layer path { stroke-linecap: round; stroke-linejoin: round; }
@@ -148,7 +150,6 @@
     .workflow-outline-layer.paused .workflow-outline-dash { animation-play-state: paused; }
     .workflow-outline-done { stroke: var(--success); stroke-width: 2; stroke-dasharray: 1 1; }
     .workflow-outline-reveal { stroke: white; stroke-width: 4; stroke-dasharray: 1 1; }
-    .edge.workflow-transfer .settled-line { stroke-dasharray: 1 1; }
     @keyframes workflow-outline-flow { to { stroke-dashoffset: var(--dash-distance); } }
     .detail { margin-top: .7rem; padding: .8rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
     .detail h2 { font-size: .98rem; overflow-wrap: anywhere; }
@@ -340,8 +341,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
   }
 
-  const completionWrap = 520;
   const completionTravel = 530;
+  const completionWrap = 520;
   const nextWrap = 420;
   let motionGraph;
   let motionLayer;
@@ -350,8 +351,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let motionPausedAt;
   let statusPausedTime = 0;
   const motionNodes = new Map();
+  const completingEdges = new Map();
   const desktopMotion = () => continuous && !document.documentElement.hasAttribute('data-workflow-inline');
-  const edgeTransfers = new Map();
 
   function svgPart(parent, tag, attributes = {}) {
     const part = document.createElementNS(svgNamespace, tag);
@@ -432,10 +433,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const key = JSON.stringify([node.dataset.attempt, nodeName(node), node.dataset.wave, node.dataset.after]);
       const previous = motionNodes.get(id);
       const sameStage = previous?.key === key;
-      const record = sameStage ? previous : {key, node};
+      const record = sameStage ? previous : {key};
       if (!sameStage) previous?.group?.remove();
       if (record.state !== state) {
         record.completedAt = state === 'completed' && record.state === 'active' && motionEnabled() ? now : undefined;
+        record.wrapDelay = record.completedAt !== undefined && dependencies(node).some(id => nodes.get(id)?.classList.contains('completed'))
+          ? completionTravel : 0;
         record.startedAt = state === 'active' && previous && motionEnabled() ? now : undefined;
         record.state = state;
       }
@@ -446,25 +449,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         record.group.remove();
         record.group = undefined;
       }
-      record.node = node;
       current.set(id, record);
     }
     for (const [id, record] of motionNodes) if (!current.has(id)) record.group?.remove();
     motionNodes.clear();
     for (const [id, record] of current) motionNodes.set(id, record);
-    for (const record of motionNodes.values()) {
-      if (record.startedAt !== undefined && !record.handoffAt) {
-        for (const dependency of dependencies(record.node)) {
-          const from = motionNodes.get(dependency);
-          if (from?.completedAt !== undefined) {
-            const arrival = from.completedAt + completionWrap + completionTravel;
-            if (arrival > now) record.handoffAt = Math.max(record.handoffAt || 0, arrival);
-          }
-        }
-      }
-      if (record.state !== 'active') record.handoffAt = undefined;
-    }
-    edgeTransfers.clear();
+    completingEdges.clear();
   }
 
   function stopStatusMotion() {
@@ -474,7 +464,17 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     motionLayer = undefined;
     motionGraph = undefined;
     motionNodes.clear();
-    edgeTransfers.clear();
+    completingEdges.clear();
+  }
+
+  function finishEdgeCompletion(edge) {
+    if (!edge.classList.contains('completing')) return;
+    edge.classList.remove('completing');
+    const line = edge.querySelector('.settled-line');
+    line.removeAttribute('pathLength');
+    line.style.removeProperty('visibility');
+    line.style.removeProperty('stroke-dashoffset');
+    edge.querySelectorAll('.flow').forEach(dash => dash.remove());
   }
 
   function settleStatusMotion() {
@@ -488,18 +488,28 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
     motionLayer.classList.toggle('paused', !motionEnabled());
     if (reduceMotion.matches) for (const record of motionNodes.values()) {
-      record.completedAt = record.startedAt = record.handoffAt = undefined;
+      record.completedAt = record.startedAt = undefined;
     }
     function paint(now) {
       statusFrame = undefined;
       let again = false;
+      for (const [edge, start] of completingEdges) {
+        const amount = reduceMotion.matches ? 1 : motionFraction(now, start, completionTravel);
+        if (amount < 1) {
+          paintTrace(edge.querySelector('.settled-line'), amount);
+          again = true;
+        } else {
+          finishEdgeCompletion(edge);
+          completingEdges.delete(edge);
+        }
+      }
       for (const record of motionNodes.values()) {
         if (!record.group) continue;
         const wrapping = record.completedAt !== undefined;
-        const progress = wrapping ? motionFraction(now, record.completedAt, completionWrap) : 1;
+        const progress = wrapping ? motionFraction(now, record.completedAt + record.wrapDelay, completionWrap) : 1;
         const done = record.state === 'completed';
         for (const path of record.solid) paintTrace(path, done ? progress : 0);
-        const revealAt = record.handoffAt ?? record.startedAt;
+        const revealAt = record.startedAt;
         const reveal = revealAt === undefined ? 1 : motionFraction(now, revealAt, nextWrap);
         const blueVisible = done ? wrapping && progress < 1 : reveal > 0;
         record.dash.style.visibility = blueVisible ? '' : 'hidden';
@@ -510,15 +520,6 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
           again = true;
         } else if (record.dash.hasAttribute('mask')) record.dash.removeAttribute('mask');
         again ||= wrapping && progress < 1;
-      }
-      for (const [edge, origin] of edgeTransfers) {
-        const start = origin.completedAt;
-        const amount = start === undefined ? 1 : motionFraction(now, start + completionWrap, completionTravel);
-        const line = edge.querySelector('.settled-line');
-        paintTrace(line, amount);
-        const tip = edge.querySelector('.tip');
-        tip.style.opacity = String(Math.max(0, (amount - .90) / .10));
-        again ||= amount < 1;
       }
       if (again && motionEnabled()) statusFrame = requestAnimationFrame(() => paint(statusTime()));
     }
@@ -545,18 +546,19 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
 
   function positionDashes(edge, connector, entering) {
     const route = edge.firstElementChild;
-    const running = edge.classList.contains('running');
+    const flowing = edge.matches('.running, .completing');
     const flow = edge.querySelector('.flow');
+    const line = edge.querySelector('.settled-line');
     if (route.getAttribute('d') !== connector) {
       route.setAttribute('d', connector);
-      edge.querySelector('.settled-line').setAttribute('d', connector);
+      line.setAttribute('d', connector);
       edge.style.setProperty('--route', `path("${connector}")`);
     }
-    if (!entering && running === Boolean(flow)) return;
+    if (!entering && flowing === Boolean(flow)) return;
     edge.querySelectorAll('.flow').forEach(dash => dash.remove());
     const tip = edge.querySelector('.tip');
     tip.getAnimations().forEach(animation => animation.cancel());
-    if (!running) return;
+    if (!flowing) return;
     const length = route.getTotalLength();
     const duration = Math.max(520, Math.min(1300, length * 12));
     const count = Math.max(3, Math.min(9, Math.round(length / 13)));
@@ -575,7 +577,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const offset = (i + .55) / count;
       dash.style.offsetDistance = `${offset * 100}%`;
       dash.style.opacity = '.83';
-      edge.append(dash);
+      edge.insertBefore(dash, line);
       if (reduceMotion.matches) continue;
       const animation = dash.animate(keyframes, {
         duration, iterations: Infinity, delay: duration * offset * (launching ? 1 : -1), fill: 'backwards',
@@ -587,29 +589,26 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   function drawEdge(svg, sourceId, id, node, connector, previousNode) {
     const edge = edgeFor(svg, sourceId, id);
     const source = nodes.get(sourceId);
-    const transfer = desktopMotion() && Boolean(source?.classList.contains('completed'));
-    edge.classList.toggle('workflow-transfer', transfer);
-    const line = edge.querySelector('.settled-line');
-    if (transfer) {
-      setAttribute(line, 'pathLength', '1');
-      const origin = motionNodes.get(sourceId);
-      if (origin) edgeTransfers.set(edge, origin);
-    } else if (line.hasAttribute('pathLength')) {
-      line.removeAttribute('pathLength');
-      line.style.removeProperty('visibility');
-      line.style.removeProperty('stroke-dashoffset');
-      edge.querySelector('.tip').style.removeProperty('opacity');
-    }
-    const running = isActive(node) && !transfer;
+    const running = isActive(node);
+    const completed = node.classList.contains('completed') && (!source || source.classList.contains('completed'));
+    const start = motionNodes.get(id)?.completedAt;
     const entering = running && (edge.dataset.attempt === undefined
       ? previousNode && (!isActive(previousNode) || previousNode.dataset.attempt !== node.dataset.attempt)
       : !edge.classList.contains('running') || edge.dataset.attempt !== node.dataset.attempt);
     if (edge.dataset.attempt !== node.dataset.attempt) edge.dataset.attempt = node.dataset.attempt;
     edge.classList.toggle('lead', !source);
-    edge.classList.toggle('waiting', node.classList.contains('pending') && !transfer);
+    edge.classList.toggle('waiting', node.classList.contains('pending'));
     edge.classList.toggle('connected', selected === node || selected === source);
     edge.classList.toggle('running', running);
-    edge.classList.toggle('completed', transfer || node.classList.contains('completed') && (!source || source.classList.contains('completed')));
+    edge.classList.toggle('completed', completed);
+    if (source && completed && start !== undefined && !reduceMotion.matches && statusTime() < start + completionTravel) {
+      if (!edge.classList.contains('completing')) {
+        edge.classList.add('completing');
+        edge.querySelector('.settled-line').setAttribute('pathLength', '1');
+        edge.querySelector('.tip').getAnimations().forEach(animation => animation.cancel());
+      }
+      completingEdges.set(edge, start);
+    } else finishEdgeCompletion(edge);
     positionDashes(edge, connector, entering);
   }
 

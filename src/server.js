@@ -1,4 +1,4 @@
-import { access, appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,6 +31,50 @@ const observedPanel = z.object({
   scroll: z.number().int().nonnegative(),
 });
 const lastObservation = new Map();
+
+async function rememberDesktopOpen(path) {
+  try {
+    await writeFile(join(path, "desktop-opened"), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+async function desktopWasOpened(path) {
+  try {
+    await access(join(path, "desktop-opened"));
+    return true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+
+  // Migrate desktop observations from installs that tracked only the active tab.
+  const ifPresent = (error) => {
+    if (error.code !== "ENOENT") throw error;
+  };
+  const presence = await readdir(join(path, "panel-presence")).catch(ifPresent);
+  if (!presence?.length) {
+    const events = await readFile(join(path, "app-events.jsonl"), "utf8").catch(ifPresent);
+    const hadFullscreen = events?.split("\n").some((line) => {
+      try { return JSON.parse(line)?.mode === "fullscreen"; }
+      catch (error) {
+        if (error instanceof SyntaxError) return false;
+        throw error;
+      }
+    });
+    if (!hadFullscreen) return false;
+  }
+  await rememberDesktopOpen(path);
+  return true;
+}
+
+async function claimDesktopTab(path, reopen) {
+  if ((!reopen && await desktopWasOpened(path)) || (!await rememberDesktopOpen(path) && !reopen)) {
+    throw new Error("This chat's WorkFlow tab has already been opened. Use reopen: true only if the user asks.");
+  }
+}
 
 async function readViewer({ threadId, viewerUrl, panelKey }) {
   const path = join(home, "workflow-panels", threadId);
@@ -105,16 +149,17 @@ registerAppResource(server, "WorkFlow", uiUri, { mimeType: RESOURCE_MIME_TYPE },
 
 registerAppTool(server, "open_workflow", {
   title: "WorkFlow",
-  description: "Open this chat's first WorkFlow tab only when the workflow script returns openPanel: true, or when the user explicitly asks to reopen it. Existing tabs update from the same chat's snapshots; each new turn does not need another opener call.",
-  inputSchema: watchedRun,
+  description: "Open this chat's WorkFlow tab automatically only when the workflow script returns openPanel: true. Pass reopen: true only when the user explicitly requests opening it again. Existing tabs update from snapshots.",
+  inputSchema: watchedRun.extend({ reopen: z.boolean().optional() }),
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   _meta: {
     ui: { resourceUri: uiUri, visibility: ["model"] },
     "openai/ui": { preferredModelDisplayMode: "fullscreen" },
   },
-}, async (run) => {
+}, async ({ reopen = false, ...run }) => {
   const { path, viewer } = await readViewer(run);
   const main = await readMain(path);
+  await claimDesktopTab(path, reopen);
   const panel = { ...run, panelKey: viewer.panelKey, panelId: randomUUID() };
   return { content: [{ type: "text", text: "WorkFlow를 표시할 준비가 됐습니다." }], _meta: {
     run: panel, main, version: snapshotVersion(main), build: manifest.version, backend: "Node.js MCP",

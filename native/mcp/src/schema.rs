@@ -26,6 +26,7 @@ pub(crate) enum Rule {
     Pattern(Pattern),
     Enum(&'static [&'static str]),
     Integer { positive: bool },
+    Boolean,
     Steps,
     Object(&'static [Field]),
 }
@@ -86,6 +87,7 @@ impl Rule {
                 }
                 schema
             }
+            Self::Boolean => json!({"type": "boolean"}),
             Self::Enum(options) => json!({"type": "string", "enum": options}),
             Self::Integer { positive } => {
                 let minimum = if positive {
@@ -123,6 +125,12 @@ impl Rule {
                 )),
                 None => issues.push(invalid_type("string")),
             },
+            Self::Boolean => {
+                if let Some(flag) = value.and_then(Value::as_bool) {
+                    return json!(flag);
+                }
+                issues.push(invalid_type("boolean"));
+            }
             Self::Enum(options) => {
                 if let Some(text) = value
                     .and_then(Value::as_str)

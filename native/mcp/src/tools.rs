@@ -63,7 +63,11 @@ const OBSERVED: &[Field] = &[
     Field::required("scroll", NONNEGATIVE),
 ];
 
-const OPEN: &[Field] = &[THREAD_ID, VIEWER_URL];
+const OPEN: &[Field] = &[
+    THREAD_ID,
+    VIEWER_URL,
+    Field::optional("reopen", Rule::Boolean),
+];
 const READ: &[Field] = &[
     THREAD_ID,
     VIEWER_URL,
@@ -84,6 +88,14 @@ pub(crate) struct Run {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct OpenArgs {
+    #[serde(flatten)]
+    pub(crate) run: Run,
+    #[serde(default)]
+    pub(crate) reopen: bool,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ReadArgs {
     #[serde(flatten)]
     pub(crate) run: Run,
@@ -101,7 +113,7 @@ pub(crate) struct ReleaseArgs {
 }
 
 pub(crate) enum Call {
-    Open(Run),
+    Open(OpenArgs),
     Read(ReadArgs),
     Release(ReleaseArgs),
 }
@@ -186,7 +198,7 @@ impl Tool {
         });
         if matches!(self, Self::Open) {
             tool["description"] = json!(
-                "Open this chat's first WorkFlow tab only when the workflow script returns openPanel: true, or when the user explicitly asks to reopen it. Existing tabs update from the same chat's snapshots; each new turn does not need another opener call."
+                "Open this chat's WorkFlow tab automatically only when the workflow script returns openPanel: true. Pass reopen: true only when the user explicitly requests opening it again. Existing tabs update from snapshots."
             );
         }
         tool

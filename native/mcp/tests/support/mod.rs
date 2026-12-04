@@ -133,6 +133,13 @@ impl Client {
         self.rpc("tools/call", json!({"name": name, "arguments": arguments}))
     }
 
+    pub(crate) fn reopen(&mut self, url: &str) -> Value {
+        self.tool(
+            "open_workflow",
+            json!({"threadId": THREAD, "viewerUrl": url, "reopen": true}),
+        )
+    }
+
     pub(crate) fn open(&mut self, url: &str) -> Value {
         self.tool(
             "open_workflow",

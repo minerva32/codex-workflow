@@ -1,3 +1,5 @@
+#[path = "../../panel_open.rs"]
+mod panel_open;
 mod panels;
 mod polls;
 mod resource;
@@ -101,7 +103,7 @@ impl Server {
     fn tool(&mut self, id: Value, call: Result<Call, String>) -> Option<(Value, Value)> {
         let result = match call {
             Err(error) => return Some((id, tools::error(error))),
-            Ok(Call::Open(run)) => self.panels.open(&run),
+            Ok(Call::Open(args)) => self.panels.open(&args.run, args.reopen),
             Ok(Call::Release(args)) => self.panels.release(args),
             Ok(Call::Read(args)) => match self.panels.read(args) {
                 Ok(Read::Ready(result)) => Ok(result),

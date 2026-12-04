@@ -9,6 +9,48 @@ use support::{
 };
 
 #[test]
+fn opens_desktop_only_once_until_the_user_requests_it_again() {
+    let mut client = Client::start();
+    let events = client.directory.join("app-events.jsonl");
+    fs::write(&events, "{\"mode\":\"inline\"}\n{partial\n").unwrap();
+    let marker = client.directory.join("desktop-opened");
+    assert_eq!(client.open(ROTATED_URL)["isError"], true);
+    assert!(
+        !marker.exists(),
+        "invalid URL must leave the first open available"
+    );
+
+    let first = client.open(URL);
+    let run = first["_meta"]["run"].clone();
+    assert!(run["panelId"].is_string());
+    let duplicate = client.open(URL);
+    assert_eq!(duplicate["isError"], true);
+    assert!(duplicate.get("_meta").is_none());
+    assert_eq!(
+        client.tool("release_workflow_panel", run),
+        json!({"content": []})
+    );
+
+    client.restart();
+    assert_eq!(client.open(URL)["isError"], true);
+    let explicit = client.reopen(URL);
+    assert!(explicit["_meta"]["run"]["panelId"].is_string());
+    assert_ne!(
+        explicit["_meta"]["run"]["panelId"],
+        first["_meta"]["run"]["panelId"]
+    );
+
+    fs::remove_file(&marker).unwrap();
+    fs::write(&events, "{\"mode\":\"fullscreen\"}\n").unwrap();
+    assert_eq!(
+        client.open(URL)["isError"],
+        true,
+        "migrate a closed tab from an older install"
+    );
+    assert!(marker.exists());
+}
+
+#[test]
 fn negotiates_legacy_protocol_and_delivers_the_mcp_app_resource() {
     let mut client = Client::start();
     for (requested, negotiated) in [
@@ -157,7 +199,7 @@ fn honors_panel_key_across_url_rotation_and_returns_empty_after_an_idle_wait() {
         "This workflow viewer is no longer current."
     );
     assert_eq!(
-        client.open(ROTATED_URL)["_meta"]["run"]["panelKey"],
+        client.reopen(ROTATED_URL)["_meta"]["run"]["panelKey"],
         ROTATED_KEY
     );
 }
@@ -393,7 +435,7 @@ fn preserves_release_across_restart_and_accepts_a_large_observation() {
         FIRST_MAIN
     );
     assert!(!presence.join(old_id).exists());
-    let new = client.open(URL)["_meta"]["run"].clone();
+    let new = client.reopen(URL)["_meta"]["run"].clone();
     assert_ne!(new["panelId"], old["panelId"]);
     let mut argument = observe(&new, None);
     argument["observed"]["settled"] = json!((1..=501).collect::<Vec<_>>());
@@ -558,7 +600,7 @@ fn wakes_waiting_reads_within_one_second_when_initial_transcript_is_created() {
     )
     .unwrap();
     client.restart();
-    let reopened = client.open(URL);
+    let reopened = client.reopen(URL);
     let run = &reopened["_meta"]["run"];
     let version = &reopened["_meta"]["version"];
     let pending = client.request(

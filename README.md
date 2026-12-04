@@ -59,7 +59,7 @@ codex plugin add workflow-dag@local-workflow
 
 Start a new chat after installing. Ask Codex to use the `workflow-panel` skill on a task. To make WorkFlow the default for parallel delegation, add this instruction to `~/.codex/AGENTS.md`:
 
-> Apply the workflow-panel skill before parallel subagent work. Prepare the pending worker nodes, start the watcher, and open the WorkFlow tab before spawning the first worker. Use the same task names in the plan and agent calls.
+> Apply the workflow-panel skill before parallel subagent work. Prepare the pending worker nodes and start the watcher. When it reports `openPanel: true`, open the WorkFlow tab before spawning the first worker. Update snapshots on follow-up turns and reopen the tab only when I ask. Use the same task names in the plan and agent calls.
 
 For LazyCodex `/ulw` runs, ask Codex to map WorkFlow to the plan's stages and use the reporting commands described in the [skill](skills/workflow-panel/SKILL.md).
 

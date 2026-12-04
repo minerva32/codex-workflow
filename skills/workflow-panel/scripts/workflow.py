@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from threading import BoundedSemaphore
-from time import monotonic, sleep, time
+from time import monotonic, sleep
 from typing import Final
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -292,18 +292,30 @@ def viewer_is_reachable(viewer):
         return False
 
 
-def panel_is_open(directory):
-    # Allow a hidden app's browser timers to be throttled to once a minute.
-    deadline = time() - 90
-    for lease in (directory / "panel-presence").glob("*"):
+def desktop_was_opened(directory):
+    marker = directory / "desktop-opened"
+    if marker.exists():
+        return True
+    previously_opened = next((directory / "panel-presence").glob("*"), None) is not None
+    if not previously_opened:
         try:
-            if lease.stat().st_mtime >= deadline:
-                return True
-            lease.unlink(missing_ok=True)
+            with (directory / "app-events.jsonl").open("rb") as events:
+                for line in events:
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(event, dict) and event.get("mode") == "fullscreen":
+                        previously_opened = True
+                        break
         except FileNotFoundError:
-            continue
-    return False
-
+            pass
+    if previously_opened:
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            pass
+    return previously_opened
 
 def decode_transcript_event(line: bytes) -> dict | None:
     try:
@@ -584,7 +596,7 @@ def main():
         url = viewer["url"]
         mobile_url = url.replace("127.0.0.1", "localhost", 1) + "?mobile=1"
         print(json.dumps({"url": url, "mobileUrl": mobile_url, "path": str(html),
-                          "openPanel": not panel_is_open(directory),
+                          "openPanel": not desktop_was_opened(directory),
                           "publication": "applied"}), flush=True)
         if args.watch_agents:
             track_agents(file, turn, plan["steps"], workers, publish,

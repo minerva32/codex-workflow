@@ -7,6 +7,7 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 ### Desktop
 
 - Expand the graph in wide desktop views, with larger cards and room for more waves.
+- Keep moving dashed links into running stages. On completion, trace incoming links in green before wrapping the completed card.
 
 ## [1.2.3] · 2026-12-03
 

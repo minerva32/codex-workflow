@@ -67,9 +67,50 @@
       padding: 1rem var(--graph-end) 1.8rem var(--graph-start);
     }
     @container (max-width: 40rem) { .graph { --visible-waves: 2; } }
+    :root[data-workflow-app]:not([data-workflow-inline]) {
+      .workflow-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; margin-top: .8rem; align-items: start; }
+      .workflow-primary, .workflow-tasks { min-width: 0; }
+      .workflow-primary > .viewport { margin-top: 0; }
+      .workflow-tasks { box-sizing: border-box; padding: .68rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
+      .workflow-tasks h2 { margin-bottom: .45rem; color: var(--muted); font-size: .75rem; font-weight: 650; letter-spacing: .01em; }
+      .workflow-tasks ol { display: grid; gap: .18rem; list-style: none; margin: 0; padding: 0; }
+      .workflow-task {
+        position: relative; display: block; width: 100%; min-width: 0;
+        padding: .42rem .45rem .42rem 1.55rem; border: 0; border-radius: .45rem;
+        background: transparent; color: var(--text); text-align: start; font: inherit; font-size: .86rem; line-height: 1.4;
+        cursor: pointer;
+      }
+      .workflow-task::before {
+        content: ''; position: absolute; inset-inline-start: .54rem; top: .78rem;
+        width: .42rem; height: .42rem; border-radius: 50%; background: var(--muted); opacity: .65;
+      }
+      .workflow-task:is([data-status="in_progress"], [data-status="verifying"])::before { background: var(--accent); opacity: 1; }
+      .workflow-task[data-status="completed"]::before {
+        width: .52rem; height: .29rem; top: .69rem; border: solid var(--success); border-width: 0 0 1.5px 1.5px;
+        border-radius: 0; background: transparent; transform: rotate(-45deg); opacity: 1;
+      }
+      .workflow-task:is([data-status="failed"], [data-status="blocked"])::before { background: var(--danger); opacity: 1; }
+      .workflow-task:hover { background: color-mix(in srgb, var(--selection) 42%, transparent); }
+      .workflow-task[aria-pressed="true"] { background: color-mix(in srgb, var(--selection) 72%, transparent); }
+      .workflow-task:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .workflow-task-name {
+        overflow-wrap: anywhere; word-break: keep-all; -webkit-box-decoration-break: clone; box-decoration-break: clone;
+        background-image: linear-gradient(currentColor, currentColor);
+        background-repeat: no-repeat; background-position: 0 55%; background-size: 0% 1.25px;
+      }
+      .workflow-task[data-status="completed"] .workflow-task-name { color: var(--muted); background-size: 100% 1.25px; }
+      .workflow-tasks.paused .workflow-task-name { animation-play-state: paused; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .workflow-task { transition: background-color 180ms var(--ease-out); }
+      .workflow-task-name { transition: color 220ms var(--ease-out); }
+      .workflow-task[data-status="completed"].just-completed .workflow-task-name { animation: workflow-task-strike 360ms var(--ease-out) both; }
+    }
+    @keyframes workflow-task-strike { from { background-size: 0% 1.25px; } to { background-size: 100% 1.25px; } }
     @media (min-width: 64rem) {
       :root[data-workflow-app]:not([data-workflow-inline]) {
         main { max-width: none; padding-inline: clamp(1.25rem, 2.7vw, 3.5rem); }
+        .workflow-body { grid-template-columns: minmax(0, 1fr) clamp(15rem, 22vw, 22rem); gap: 1rem; }
         .graph {
           --wave-width: clamp(14rem, calc((100cqi - var(--graph-start) - var(--graph-end) - (var(--visible-waves) - 1) * var(--wave-gap)) / var(--visible-waves)), 24rem);
           grid-template-columns: repeat(var(--waves), var(--wave-width));
@@ -188,6 +229,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   const minimumZoom = .9;
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];
   const nodeName = node => node.querySelector('.node-name').textContent;
+  const nodeStatus = node => node.classList[1] || 'pending';
   const isActive = node => node?.matches?.('.in_progress, .verifying');
   const isSettled = node => node.matches('.completed, .failed, .blocked, .cancelled');
   const isRestart = (previous, node) => previous && isActive(node) && (previous.dataset.attempt !== node.dataset.attempt
@@ -208,12 +250,15 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let graph;
   let nodes;
   let selected;
+  let taskList;
+  const taskButtons = new Map();
   let edges = new Map();
   let edgeFrame;
   let activeStagesFrame;
   let motionPaused = false;
   let following = true;
   let pan;
+  const desktopApp = () => continuous && !document.documentElement.hasAttribute('data-workflow-inline');
   const motionEnabled = () => !reduceMotion.matches && !motionPaused;
 
   function setText(element, text) {
@@ -230,7 +275,71 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     return new Map([...container.querySelectorAll('.node')].map(node => [node.dataset.step, node]));
   }
 
-  function mount(preferredStep, previousEdges = []) {
+  function mountTasks(previousNodes) {
+    taskButtons.clear();
+    taskList = undefined;
+    if (!desktopApp()) return;
+    const viewport = graph.parentElement;
+    const detail = main.querySelector('#detail');
+    if (!viewport || !detail) return;
+    const body = document.createElement('div');
+    body.className = 'workflow-body';
+    const primary = document.createElement('div');
+    primary.className = 'workflow-primary';
+    viewport.before(body);
+    primary.append(viewport, detail);
+    taskList = document.createElement('section');
+    taskList.className = 'workflow-tasks';
+    taskList.setAttribute('aria-labelledby', 'workflow-tasks-heading');
+    taskList.classList.toggle('paused', !motionEnabled());
+    const heading = document.createElement('h2');
+    heading.id = 'workflow-tasks-heading';
+    heading.textContent = 'Tasks';
+    const list = document.createElement('ol');
+    const ordered = [...nodes.values()].sort((a, b) => Number(a.dataset.step) - Number(b.dataset.step));
+    for (const node of ordered) {
+      const step = node.dataset.step;
+      const status = nodeStatus(node);
+      const item = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'workflow-task';
+      button.dataset.taskStep = step;
+      button.dataset.status = status;
+      button.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-controls', 'detail');
+      const prev = previousNodes?.get(step);
+      if (status === 'completed' && prev && nodeStatus(prev) !== 'completed' && motionEnabled()) {
+        button.classList.add('just-completed');
+      }
+      const label = document.createElement('span');
+      label.className = 'workflow-task-name';
+      label.textContent = nodeName(node);
+      const state = document.createElement('span');
+      state.className = 'workflow-task-state sr-only';
+      state.textContent = ` · ${node.querySelector('.state').textContent}`;
+      button.append(label, state);
+      item.append(button);
+      list.append(item);
+      taskButtons.set(step, button);
+    }
+    taskList.append(heading, list);
+    body.append(primary, taskList);
+  }
+
+  function syncTaskButton(id, node) {
+    const button = taskButtons.get(id);
+    if (!button) return;
+    const status = nodeStatus(node);
+    if (button.dataset.status !== status) {
+      button.dataset.status = status;
+      button.classList.toggle('just-completed', status === 'completed' && motionEnabled());
+    }
+    setText(button.querySelector('.workflow-task-name'), nodeName(node));
+    setText(button.querySelector('.workflow-task-state'), ` · ${node.querySelector('.state').textContent}`);
+  }
+
+  function mount(preferredStep, previousEdges = [], previousNodes) {
     graphObserver.disconnect();
     main.querySelector('.theme-toggle')?.remove();
     if (buildLabel) main.querySelector('.top p').title = buildLabel;
@@ -257,6 +366,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       oldSummary.hidden = false;
       update.append(document.createElement('h3'), oldSummary);
     }
+    mountTasks(previousNodes);
     selectNode(nodes.get(preferredStep)
       ?? graph.querySelector('.in_progress, .verifying')
       ?? graph.querySelector('.failed, .blocked')
@@ -271,8 +381,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const changedStep = selected?.dataset.step !== node.dataset.step;
     if (selected !== node) {
       selected?.setAttribute('aria-pressed', 'false');
+      taskButtons.get(selected?.dataset.step)?.setAttribute('aria-pressed', 'false');
       selected = node;
       selected.setAttribute('aria-pressed', 'true');
+      taskButtons.get(selected.dataset.step)?.setAttribute('aria-pressed', 'true');
       for (const edge of edges.values()) {
         edge.classList.toggle('connected', edge.dataset.from === selected.dataset.step || edge.dataset.to === selected.dataset.step);
       }
@@ -352,7 +464,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let statusPausedTime = 0;
   const motionNodes = new Map();
   const completingEdges = new Map();
-  const desktopMotion = () => continuous && !document.documentElement.hasAttribute('data-workflow-inline');
+  const desktopMotion = desktopApp;
 
   function svgPart(parent, tag, attributes = {}) {
     const part = document.createElementNS(svgNamespace, tag);
@@ -801,6 +913,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     for (const part of graph.querySelectorAll('.tip, .flow')) {
       for (const animation of part.getAnimations()) motionPaused ? animation.pause() : animation.play();
     }
+    taskList?.classList.toggle('paused', !motionEnabled());
     settleStatusMotion();
   }
 
@@ -818,6 +931,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const { scrollLeft, scrollTop } = graph.parentElement;
       const zoom = Number(graph.style.zoom) || 1;
       const focused = document.activeElement;
+      const focusedTaskStep = main.contains(focused) ? focused?.dataset.taskStep : undefined;
       const control = ['.viewport', '.follow-toggle', '.motion-toggle', '.active-stages', '.attempt-history summary']
         .find(selector => main.contains(focused) && focused.matches(selector));
       const selectedStep = selected.dataset.step;
@@ -830,7 +944,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const restarted = [...incoming.values()].findLast(node => isRestart(previousNodes?.get(node.dataset.step), node));
       main.replaceWith(next);
       main = next;
-      mount(sameTurn ? selectedStep : undefined, sameTurn ? edges : undefined);
+      mount(sameTurn ? selectedStep : undefined, sameTurn ? edges : undefined, previousNodes);
       setFollowing(following);
       const history = main.querySelector('.attempt-history');
       const sameSelection = sameTurn && selected.dataset.step === selectedStep;
@@ -838,7 +952,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       if (sameTurn) {
         setGraphZoom(zoom);
         graph.parentElement.scrollTo({left: scrollLeft, top: scrollTop, behavior: 'instant'});
-        nodes.get(focused?.dataset.step)?.focus({preventScroll: true});
+        (focusedTaskStep ? taskButtons.get(focusedTaskStep) : nodes.get(focused?.dataset.step))?.focus({preventScroll: true});
       }
       if (control && (control !== '.attempt-history summary' || sameSelection && !history?.hidden)) {
         main.querySelector(control)?.focus({preventScroll: true});
@@ -892,6 +1006,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const description = node.parentElement.querySelector('.sr-only');
       const nextDescription = update.parentElement.querySelector('.sr-only');
       if (description && nextDescription) setText(description, nextDescription.textContent);
+      syncTaskButton(id, node);
       inspectorChanged ||= nameChanged || (node === selected && (detailChanged || stateTextChanged));
       if (stateChanged && motionEnabled()) {
         node.animate([{boxShadow: '0 0 0 2px var(--accent)'}, {boxShadow: '0 0 0 0px transparent'}], {duration: 360, easing: 'ease-out'});
@@ -966,6 +1081,19 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   });
 
   document.addEventListener('click', event => {
+    const taskButton = event.target.closest('.workflow-task');
+    if (taskButton) {
+      const node = nodes.get(taskButton.dataset.taskStep);
+      if (node) {
+        setFollowing(false);
+        const previousZoom = graph.style.zoom;
+        setGraphZoom(1);
+        selectNode(node);
+        scrollNodesIntoView([node]);
+        if (graph.style.zoom !== previousZoom) scheduleEdges();
+      }
+      return;
+    }
     const button = event.target.closest('.node');
     if (button || event.target.closest('.attempt-history summary')) setFollowing(false);
     if (button && button !== selected) selectNode(button);
@@ -996,6 +1124,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   window.addEventListener('resize', followCurrentWork);
   reduceMotion.addEventListener('change', () => {
     if (reduceMotion.matches) for (const animation of document.getAnimations()) animation.cancel();
+    taskList?.classList.toggle('paused', !motionEnabled());
     graph.querySelectorAll('.flow').forEach(dash => dash.remove());
     scheduleEdges();
   });

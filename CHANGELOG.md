@@ -6,6 +6,7 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Desktop
 
+- Show a live Tasks checklist below the selected stage in narrow views and beside the graph in wide views. Completed tasks gain a muted strike-through.
 - Open the WorkFlow tab automatically once per chat. Follow-up turns keep publishing updates, and a closed tab reopens on request.
 - Expand the graph in wide desktop views, with larger cards and room for more waves.
 - Keep moving dashed links into running stages. On completion, trace incoming links in green before wrapping the completed card.

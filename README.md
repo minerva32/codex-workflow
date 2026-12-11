@@ -12,7 +12,7 @@ WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live 
 
 - Watch parallel subagents start, finish, or stop. Each worker node shows its recorded Codex task name. The details also show its nickname when available.
 - Click a node to read its progress, result, or blocker. Retries reuse the same node and preserve previous attempts in a collapsed section.
-- Use the live Tasks list to see every stage in plan order and jump to its details. It sits below the graph details in the side panel and moves to the right in wide views.
+- Use the live Tasks list to see every stage in plan order and jump to its details. It sits below the graph details in the side panel and moves next to the stage details below the full-width graph in wide views.
 - Follow the active wave with the crosshair or drag the graph background to look around. When active stages are outside the viewport, use the arrow and count to jump to them. The panel follows the Codex theme.
 - Use the arrow keys to move between stages and waves, and Enter to open details. Hover over WorkFlow to see the version and MCP backend.
 - Keep one WorkFlow tab open across follow-ups in the same chat. The graph updates as new stages are prepared.

@@ -68,9 +68,9 @@
     }
     @container (max-width: 40rem) { .graph { --visible-waves: 2; } }
     :root[data-workflow-app]:not([data-workflow-inline]) {
-      .workflow-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; margin-top: .8rem; align-items: start; }
-      .workflow-primary, .workflow-tasks { min-width: 0; }
-      .workflow-primary > .viewport { margin-top: 0; }
+      .workflow-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; margin-top: .7rem; align-items: start; }
+      .workflow-body > * { min-width: 0; }
+      .workflow-body > .detail { margin: 0; max-inline-size: none; }
       .workflow-tasks { box-sizing: border-box; padding: .68rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
       .workflow-tasks h2 { margin-bottom: .45rem; color: var(--muted); font-size: .75rem; font-weight: 650; letter-spacing: .01em; }
       .workflow-tasks ol { display: grid; gap: .18rem; list-style: none; margin: 0; padding: 0; }
@@ -279,15 +279,11 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     taskButtons.clear();
     taskList = undefined;
     if (!desktopApp()) return;
-    const viewport = graph.parentElement;
     const detail = main.querySelector('#detail');
-    if (!viewport || !detail) return;
+    if (!detail) return;
     const body = document.createElement('div');
     body.className = 'workflow-body';
-    const primary = document.createElement('div');
-    primary.className = 'workflow-primary';
-    viewport.before(body);
-    primary.append(viewport, detail);
+    detail.before(body);
     taskList = document.createElement('section');
     taskList.className = 'workflow-tasks';
     taskList.setAttribute('aria-labelledby', 'workflow-tasks-heading');
@@ -324,7 +320,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       taskButtons.set(step, button);
     }
     taskList.append(heading, list);
-    body.append(primary, taskList);
+    body.append(detail, taskList);
   }
 
   function syncTaskButton(id, node) {

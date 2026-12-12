@@ -215,23 +215,18 @@ impl Plan {
     }
 
     pub(crate) fn check_live_revision(&self, previous: &Self) -> Result<()> {
-        let tracked = |plan: &Self| {
-            plan.steps
-                .iter()
-                .enumerate()
-                .filter(|(_, step)| step.agent.is_some())
-                .map(|(index, step)| {
-                    (
-                        index,
-                        step.name.clone(),
-                        step.agent.clone(),
-                        step.retry_agents.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
+        fn tracked(plan: &Plan) -> impl Iterator<Item = (usize, &str, &str, Option<&[String]>)> {
+            plan.steps.iter().enumerate().filter_map(|(index, step)| {
+                Some((
+                    index,
+                    step.name.as_str(),
+                    step.agent.as_deref()?,
+                    step.retry_agents.as_deref(),
+                ))
+            })
+        }
         ensure!(
-            self.title == previous.title && tracked(self) == tracked(previous),
+            self.title == previous.title && tracked(self).eq(tracked(previous)),
             "Keep the title and tracked stages in place while their agent watcher is running."
         );
         Ok(())

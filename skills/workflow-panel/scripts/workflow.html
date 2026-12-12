@@ -278,6 +278,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   activeStages.setAttribute('aria-label', '진행 중인 작업으로 이동');
   activeStages.hidden = true;
   let activeChoices = [];
+  let activeChoicesDirty = true;
   let activeOutside = '';
   let main = document.querySelector('main');
   let snapshot = main.outerHTML;
@@ -454,6 +455,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     nodes = indexNodes(graph);
     nodeInfo = new Map();
     activeList = [];
+    activeChoicesDirty = true;
     for (const [id, node] of nodes) {
       const parts = nodeParts(node);
       const after = dependencies(node);
@@ -1106,16 +1108,20 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       }
       const visible = outside[0] || outside[1] || outside[2] || outside[3];
       if (visible) {
-        const choices = activeList.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeInfo.get(node.dataset.step).nameEl.textContent}`]);
-        const choicesChanged = choices.length !== activeChoices.length
-          || choices.some(([id, label], index) => id !== activeChoices[index][0] || label !== activeChoices[index][1]);
+        let choicesChanged = false;
+        if (activeChoicesDirty) {
+          const choices = activeList.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeInfo.get(node.dataset.step).nameEl.textContent}`]);
+          choicesChanged = choices.length !== activeChoices.length
+            || choices.some(([id, label], index) => id !== activeChoices[index][0] || label !== activeChoices[index][1]);
+          if (choicesChanged) activeChoices = choices;
+          activeChoicesDirty = false;
+        }
         const outsideKey = outside.join(',');
         if (choicesChanged || outsideKey !== activeOutside) {
           const [left, right, above, below] = outside;
           const hint = [left && `← ${left}`, right && `${right} →`, above && `↑ ${above}`, below && `${below} ↓`].filter(Boolean).join(' ');
           if (choicesChanged) {
-            activeStages.replaceChildren(new Option(hint, ''), ...choices.map(([id, label]) => new Option(label, id)));
-            activeChoices = choices;
+            activeStages.replaceChildren(new Option(hint, ''), ...activeChoices.map(([id, label]) => new Option(label, id)));
           } else {
             activeStages.options[0].text = hint;
             activeStages.selectedIndex = 0;
@@ -1252,16 +1258,20 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (stateChanged && motionEnabled()) {
       node.animate([{boxShadow: '0 0 0 2px var(--accent)'}, {boxShadow: '0 0 0 0px transparent'}], {duration: 360, easing: 'ease-out'});
     }
+    const activeNameChanged = nameChanged && isActive(node);
+    if (activeNameChanged) activeChoicesDirty = true;
     return {
       stateChanged, attemptChanged, restarted, nameChanged,
-      activeNameChanged: nameChanged && isActive(node),
+      activeNameChanged,
       inspectorChanged: nameChanged || (node === selected && (detailChanged || stateTextChanged)),
     };
   }
 
   function rebuildActiveList() {
+    const previous = activeList;
     activeList = [];
     for (const node of nodes.values()) if (isActive(node)) activeList.push(node);
+    activeChoicesDirty ||= activeList.length !== previous.length || activeList.some((node, index) => node !== previous[index]);
   }
 
   function tryPatchSingleNode(prevMain, nextMain) {

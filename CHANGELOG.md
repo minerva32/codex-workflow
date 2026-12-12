@@ -12,6 +12,7 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Desktop
 
+- Animate the first board and newly added cards, carrying each visible dependent card from its prerequisite. Distinguish retries in place and respect paused or reduced motion.
 - Jump to an unfinished prerequisite from a waiting stage and highlight the dependency in the graph.
 - Inspect the added and changed stages after an additional request is applied, including before and after values.
 - Preserve the authored DAG across confirmed goal continuations, including completed results and retry history.

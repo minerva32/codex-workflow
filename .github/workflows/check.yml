@@ -36,7 +36,7 @@ jobs:
         run: python3 native/watcher/tests/cli_parity.py "$PWD/workflow-dag/dist/workflow"
       - name: Test legacy installation and forced fallback
         run: |
-          npm run build:legacy
+          npm run build:legacy-server
           legacy="$RUNNER_TEMP/workflow-legacy"
           mkdir -p "$legacy/workflow-dag/dist"
           cp -R .agents skills "$legacy/"

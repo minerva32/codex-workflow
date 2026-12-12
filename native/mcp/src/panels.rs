@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Read as _, Write};
+use std::io::{self, Read as _, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -137,10 +137,26 @@ impl Panels {
             let presence = path.join("panel-presence");
             private_dir(&presence)?;
             let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            options.write(true).create(true).truncate(false);
             #[cfg(unix)]
             options.mode(0o600);
-            options.open(presence.join(id))?;
+            let mut marker = options.open(presence.join(id))?;
+            let nonempty = match marker.metadata() {
+                Ok(metadata) => metadata.is_file() && metadata.len() != 0,
+                // An ACL can let us write the marker while denying access to its attributes.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    match marker.seek(SeekFrom::End(0)) {
+                        Ok(size) => size != 0,
+                        Err(error) if error.kind() == io::ErrorKind::NotSeekable => false,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            if nonempty {
+                marker.set_len(0)?;
+            }
+            drop(marker);
             if is_released(path, run) {
                 return remove_presence(path, id);
             }

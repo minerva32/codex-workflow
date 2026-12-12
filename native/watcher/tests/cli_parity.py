@@ -263,6 +263,13 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
             ]}
             os.kill(watcher.pid, signal.SIGSTOP)
             try:
+                reassigned = {**BASE_PLAN, "steps": [
+                    {**BASE_PLAN["steps"][0], "agent": "replacement"},
+                    *BASE_PLAN["steps"][1:],
+                ]}
+                rejected = fixture.command_run(payload=reassigned)
+                assert rejected.returncode != 0
+                assert b"Keep the title and tracked stages in place" in rejected.stderr
                 edit = fixture.command_run(payload=revised)
                 assert edit.returncode == 0, edit.stderr.decode()
                 receipt = json.loads(edit.stdout)

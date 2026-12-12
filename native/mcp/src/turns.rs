@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use crate::panels::fingerprint;
 use chrono::DateTime;
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::Deserialize;
 
 #[cfg(unix)]
@@ -426,9 +426,13 @@ impl Turn {
     reason = "these patterns match the crate-owned workflow template"
 )]
 fn settle_authored(main: &str, state: State) -> Option<String> {
+    const NODE: &str = r#"<button class="node "#;
+    const HEADER: &str = r#"<header class="top"><p>WorkFlow</p><span>"#;
     static ACTIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?s)<button class="node (in_progress|verifying)"[^>]*>.*?</button>"#)
-            .expect("valid node markup pattern")
+        Regex::new(&format!(
+            r#"(?s){NODE}(?:in_progress|verifying)"[^>]*>.*?</button>"#
+        ))
+        .expect("valid node markup pattern")
     });
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"<span class="state">[^<]*</span>"#).expect("valid stage label pattern")
@@ -437,7 +441,7 @@ fn settle_authored(main: &str, state: State) -> Option<String> {
         Regex::new(r#"data-result="[^"]*""#).expect("valid result attribute pattern")
     });
     static COUNT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(<header class="top"><p>WorkFlow</p><span>)[0-9]+개 실행 중 · "#)
+        Regex::new(&format!(r#"{HEADER}[0-9]+개 실행 중 · "#))
             .expect("valid header summary pattern")
     });
     let (status, label, result, header) = match state {
@@ -450,27 +454,35 @@ fn settle_authored(main: &str, state: State) -> Option<String> {
         ),
         State::Running => return None,
     };
-    if !ACTIVE.is_match(main) {
-        return None;
+    let mut active = ACTIVE.find_iter(main);
+    let first = active.next()?;
+    let label = format!(r#"<span class="state">{label}</span>"#);
+    let result = format!(r#"data-result="{result}""#);
+    let mut markup = String::with_capacity(main.len());
+    let mut end = 0;
+    for node in std::iter::once(first).chain(active) {
+        let status_start = node.start() + NODE.len();
+        let status_end = status_start + main[status_start..node.end()].find('"')?;
+        let button_start = markup.len() + (node.start() - end);
+        markup.push_str(&main[end..status_start]);
+        markup.push_str(status);
+        markup.push_str(&main[status_end..node.end()]);
+        if let Some(old) = LABEL.find(&markup[button_start..]) {
+            markup.replace_range(button_start + old.start()..button_start + old.end(), &label);
+        }
+        if let Some(old) = RESULT.find(&markup[button_start..]) {
+            markup.replace_range(
+                button_start + old.start()..button_start + old.end(),
+                &result,
+            );
+        }
+        end = node.end();
     }
-    let markup = ACTIVE.replace_all(main, |captures: &Captures<'_>| {
-        let button = captures[0].replacen(
-            &format!(r#"class="node {}""#, &captures[1]),
-            &format!(r#"class="node {status}""#),
-            1,
-        );
-        let button = LABEL.replace(&button, format!(r#"<span class="state">{label}</span>"#));
-        RESULT
-            .replace(&button, format!(r#"data-result="{result}""#))
-            .into_owned()
-    });
-    Some(
-        COUNT
-            .replace(&markup, |capture: &Captures<'_>| {
-                format!("{}{header}", &capture[1])
-            })
-            .into_owned(),
-    )
+    markup.push_str(&main[end..]);
+    if let Some(count) = COUNT.find(&markup) {
+        markup.replace_range(count.start() + HEADER.len()..count.end(), header);
+    }
+    Some(markup)
 }
 
 fn escape(text: &str) -> String {

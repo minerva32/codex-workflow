@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-scripts=$(dirname "$0")
+case "$0" in */*) scripts=${0%/*} ;; *) scripts=. ;; esac
 if [ "${WORKFLOW_USE_LEGACY:-}" != 1 ] && [ -x "$scripts/workflow-native" ]; then
   exec "$scripts/workflow-native" "$@"
 fi

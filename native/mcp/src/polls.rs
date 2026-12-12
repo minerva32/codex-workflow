@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
@@ -43,7 +44,7 @@ struct Pending {
     stamp: Option<FileStamp>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     modified: SystemTime,
     length: u64,
@@ -62,14 +63,29 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 impl Pending {
-    fn transcript_changed(&mut self, panels: &Panels, missing: &mut HashSet<String>) -> bool {
+    fn transcript_changed(
+        &mut self,
+        panels: &Panels,
+        missing: &mut HashSet<String>,
+        stamps: Option<&mut HashMap<OsString, Option<FileStamp>>>,
+    ) -> bool {
         if self.transcript.is_none() && !missing.contains(&self.run.thread_id) {
             self.transcript = panels.transcript_path(&self.run);
             if self.transcript.is_none() {
                 missing.insert(self.run.thread_id.clone());
             }
         }
-        let stamp = self.transcript.as_deref().and_then(file_stamp);
+        let stamp = self.transcript.as_deref().and_then(|path| match stamps {
+            Some(stamps) => match stamps.get(path.as_os_str()) {
+                Some(stamp) => *stamp,
+                None => {
+                    let stamp = file_stamp(path);
+                    stamps.insert(path.as_os_str().to_owned(), stamp);
+                    stamp
+                }
+            },
+            None => file_stamp(path),
+        });
         if stamp == self.stamp {
             return false;
         }
@@ -159,11 +175,13 @@ impl Polls {
         }
         let mut completed = Vec::new();
         let mut missing = HashSet::new();
+        // A shared transcript has the same thread suffix and watched panel directory.
+        let mut stamps = (probe && self.pending.len() > self.watchers.len()).then(HashMap::new);
         let mut index = 0;
         while let Some(poll) = self.pending.get_mut(index) {
             if changed_path == Some(&poll.path)
                 || poll.deadline <= now
-                || (probe && poll.transcript_changed(panels, &mut missing))
+                || (probe && poll.transcript_changed(panels, &mut missing, stamps.as_mut()))
             {
                 let snapshot = panels.snapshot(&poll.run);
                 if poll.deadline > now

@@ -1,7 +1,7 @@
 mod support;
 
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use support::{
@@ -150,6 +150,44 @@ fn delivers_atomic_updates_to_concurrent_reads_and_keeps_released_presence_remov
     );
     client.tool("read_workflow_snapshot", observe(run, None));
     assert!(!presence.exists());
+}
+
+#[test]
+fn leaves_empty_presence_untouched_and_repairs_changed_markers() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let run = &opened["_meta"]["run"];
+    let args = observe(run, None);
+    let presence = client
+        .directory
+        .join("panel-presence")
+        .join(run["panelId"].as_str().unwrap());
+    let expected = client.tool("read_workflow_snapshot", args.clone());
+    assert_eq!(expected["structuredContent"]["main"], FIRST_MAIN);
+
+    let file = fs::File::options().write(true).open(&presence).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800))
+        .unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    drop(file);
+    assert_eq!(
+        client.tool("read_workflow_snapshot", args.clone()),
+        expected
+    );
+    assert_eq!(
+        fs::metadata(&presence).unwrap().modified().unwrap(),
+        modified
+    );
+
+    fs::write(&presence, "stale contents").unwrap();
+    assert_eq!(
+        client.tool("read_workflow_snapshot", args.clone()),
+        expected
+    );
+    assert_eq!(fs::metadata(&presence).unwrap().len(), 0);
+    fs::remove_file(&presence).unwrap();
+    assert_eq!(client.tool("read_workflow_snapshot", args), expected);
+    assert_eq!(fs::metadata(&presence).unwrap().len(), 0);
 }
 
 #[test]

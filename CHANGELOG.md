@@ -10,6 +10,7 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Desktop
 
+- Update a changed stage in place and reuse graph geometry and inspector references across progress snapshots.
 - Show a live Tasks checklist beneath the graph. In wide views, stage details and Tasks sit side by side below the full-width DAG. Completed tasks gain a muted strike-through.
 - Open the WorkFlow tab automatically once per chat. Follow-up turns keep publishing updates, and a closed tab reopens on request.
 - Expand the graph in wide desktop views, with larger cards and room for more waves.

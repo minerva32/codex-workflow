@@ -227,14 +227,48 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   document.documentElement.toggleAttribute('data-workflow-app', continuous);
   const svgNamespace = 'http://www.w3.org/2000/svg';
   const minimumZoom = .9;
+  const quadCornerFactor = 1 + Math.asinh(1) / Math.SQRT2;
   const dependencies = node => node.dataset.after ? node.dataset.after.split(' ') : [];
-  const nodeName = node => node.querySelector('.node-name').textContent;
+  const nodeName = node => (nodeInfo.get(node.dataset.step)?.nameEl ?? node.querySelector('.node-name')).textContent;
   const nodeStatus = node => node.classList[1] || 'pending';
-  const isActive = node => node?.matches?.('.in_progress, .verifying');
-  const isSettled = node => node.matches('.completed, .failed, .blocked, .cancelled');
+  const isActive = node => node?.classList ? node.classList.contains('in_progress') || node.classList.contains('verifying') : false;
+  const isSettled = node => node.classList.contains('completed') || node.classList.contains('failed')
+    || node.classList.contains('blocked') || node.classList.contains('cancelled');
   const isRestart = (previous, node) => previous && isActive(node) && (previous.dataset.attempt !== node.dataset.attempt
     || (!isActive(previous) && (Number(node.dataset.attempt) > 1 || !previous.classList.contains('pending'))));
-  const graphObserver = new ResizeObserver(scheduleEdges);
+  let observedSizes = new WeakMap();
+  let awaitingInitialResize = false;
+  let lastGraphRect;
+  let lastViewportRect;
+  const graphObserver = new ResizeObserver(entries => {
+    let changed = false;
+    for (const entry of entries) {
+      const box = entry.borderBoxSize?.[0];
+      const w = box ? box.inlineSize : entry.contentRect.width;
+      const h = box ? box.blockSize : entry.contentRect.height;
+      const prev = observedSizes.get(entry.target);
+      if (!prev || Math.abs(prev.w - w) > .5 || Math.abs(prev.h - h) > .5) {
+        observedSizes.set(entry.target, {w, h});
+        if (!awaitingInitialResize) changed = true;
+      }
+    }
+    if (awaitingInitialResize) {
+      awaitingInitialResize = false;
+      for (const entry of entries) {
+        if (entry.target === graph && lastGraphRect
+          && (Math.abs(entry.contentRect.width - lastGraphRect.w) > .5 || Math.abs(entry.contentRect.height - lastGraphRect.h) > .5)) {
+          changed = true;
+          break;
+        }
+        if (entry.target === graph?.parentElement && lastViewportRect
+          && (Math.abs(entry.contentRect.width - lastViewportRect.w) > .5 || Math.abs(entry.contentRect.height - lastViewportRect.h) > .5)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) scheduleEdges();
+  });
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const connectionStatus = document.createElement('p');
   connectionStatus.className = 'connection-status';
@@ -247,17 +281,28 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let main = document.querySelector('main');
   let snapshot = main.outerHTML;
   let lastHtml;
+  let lastMain;
   let graph;
+  let graphSvg;
+  let headerRefs;
+  let detailRefs;
   let nodes;
+  let nodeInfo = new Map();
+  let activeList = [];
   let selected;
   let taskList;
   const taskButtons = new Map();
   let edges = new Map();
+  const edgeParts = new WeakMap();
+  const edgesByStep = new Map();
+  const connectedEdges = new Set();
   let edgeFrame;
   let activeStagesFrame;
+  let followFrame;
   let motionPaused = false;
   let following = true;
   let pan;
+  const fragTemplate = document.createElement('template');
   const desktopApp = () => continuous && !document.documentElement.hasAttribute('data-workflow-inline');
   const motionEnabled = () => !reduceMotion.matches && !motionPaused;
 
@@ -272,14 +317,60 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   }
 
   function indexNodes(container) {
-    return new Map([...container.querySelectorAll('.node')].map(node => [node.dataset.step, node]));
+    const map = new Map();
+    for (const node of container.querySelectorAll('.node')) map.set(node.dataset.step, node);
+    return map;
+  }
+
+  function nodeParts(node) {
+    const first = node.firstElementChild;
+    const nameEl = first?.classList.contains('node-name') ? first : node.querySelector('.node-name');
+    const second = first?.nextElementSibling;
+    let stateEl, assigneeEl;
+    if (second?.classList.contains('node-meta')) {
+      stateEl = second.firstElementChild;
+      assigneeEl = stateEl?.nextElementSibling?.classList.contains('node-assignee') ? stateEl.nextElementSibling : null;
+    } else {
+      stateEl = second?.classList.contains('state') ? second : node.querySelector('.state');
+      assigneeEl = node.querySelector('.node-assignee');
+    }
+    const sib = node.nextElementSibling;
+    const srEl = sib?.classList.contains('sr-only') ? sib : null;
+    return { nameEl, stateEl, assigneeEl, srEl };
+  }
+
+  function registerEdge(edge, from, to, isNew = false) {
+    let route = edge.firstElementChild;
+    let line = route?.nextElementSibling;
+    if (!line?.classList.contains('settled-line')) line = edge.querySelector('.settled-line');
+    let tip = line?.nextElementSibling;
+    if (!tip?.classList.contains('tip')) tip = edge.querySelector('.tip');
+    const meta = {
+      route, line, tip,
+      d: isNew ? '' : (route?.getAttribute('d') || ''),
+      hasFlow: isNew ? false : Boolean(edge.querySelector('.flow')),
+      from, to,
+    };
+    edgeParts.set(edge, meta);
+    if (from) {
+      let set = edgesByStep.get(from);
+      if (!set) edgesByStep.set(from, set = new Set());
+      set.add(edge);
+    }
+    if (to) {
+      let set = edgesByStep.get(to);
+      if (!set) edgesByStep.set(to, set = new Set());
+      set.add(edge);
+    }
+    if (edge.classList.contains('connected')) connectedEdges.add(edge);
+    return meta;
   }
 
   function mountTasks(previousNodes) {
     taskButtons.clear();
     taskList = undefined;
     if (!desktopApp()) return;
-    const detail = main.querySelector('#detail');
+    const detail = detailRefs.detail;
     if (!detail) return;
     const body = document.createElement('div');
     body.className = 'workflow-body';
@@ -295,6 +386,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const ordered = [...nodes.values()].sort((a, b) => Number(a.dataset.step) - Number(b.dataset.step));
     for (const node of ordered) {
       const step = node.dataset.step;
+      const info = nodeInfo.get(step);
       const status = nodeStatus(node);
       const item = document.createElement('li');
       const button = document.createElement('button');
@@ -310,51 +402,80 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       }
       const label = document.createElement('span');
       label.className = 'workflow-task-name';
-      label.textContent = nodeName(node);
+      label.textContent = info.nameEl.textContent;
       const state = document.createElement('span');
       state.className = 'workflow-task-state sr-only';
-      state.textContent = ` · ${node.querySelector('.state').textContent}`;
+      state.textContent = ` · ${info.stateEl.textContent}`;
       button.append(label, state);
       item.append(button);
       list.append(item);
       taskButtons.set(step, button);
+      info.taskBtn = button;
+      info.taskNameEl = label;
+      info.taskStateEl = state;
     }
     taskList.append(heading, list);
     body.append(detail, taskList);
   }
 
-  function syncTaskButton(id, node) {
-    const button = taskButtons.get(id);
+  function syncTaskButton(info) {
+    const button = info.taskBtn;
     if (!button) return;
-    const status = nodeStatus(node);
+    const status = nodeStatus(info.node);
     if (button.dataset.status !== status) {
       button.dataset.status = status;
       button.classList.toggle('just-completed', status === 'completed' && motionEnabled());
     }
-    setText(button.querySelector('.workflow-task-name'), nodeName(node));
-    setText(button.querySelector('.workflow-task-state'), ` · ${node.querySelector('.state').textContent}`);
+    setText(info.taskNameEl, info.nameEl.textContent);
+    setText(info.taskStateEl, ` · ${info.stateEl.textContent}`);
   }
 
   function mount(preferredStep, previousEdges = [], previousNodes) {
     graphObserver.disconnect();
+    observedSizes = new WeakMap();
+    awaitingInitialResize = true;
     main.querySelector('.theme-toggle')?.remove();
-    if (buildLabel) main.querySelector('.top p').title = buildLabel;
-    main.querySelector('.top').after(connectionStatus);
+    const top = main.querySelector('.top');
+    const topP = top.querySelector('p');
+    const topSpan = top.querySelector('span');
+    if (buildLabel) topP.title = buildLabel;
+    top.after(connectionStatus);
+    headerRefs = {
+      top, topP, topSpan,
+      h1: main.querySelector('h1'),
+      progress: main.querySelector('progress'),
+      followToggle: main.querySelector('.follow-toggle'),
+      motionToggle: main.querySelector('.motion-toggle'),
+    };
     graph = main.querySelector('.graph');
+    graphSvg = graph.querySelector('.edges');
     main.querySelector('.graph-tools').prepend(activeStages);
     nodes = indexNodes(graph);
+    nodeInfo = new Map();
+    activeList = [];
+    for (const [id, node] of nodes) {
+      const parts = nodeParts(node);
+      const after = dependencies(node);
+      nodeInfo.set(id, { node, li: node.parentElement, ...parts, after, downstream: [] });
+      if (isActive(node)) activeList.push(node);
+    }
+    for (const [id, info] of nodeInfo) {
+      for (const depId of info.after) nodeInfo.get(depId)?.downstream.push(id);
+    }
     edges = new Map();
-    const svg = graph.querySelector('.edges');
+    edgesByStep.clear();
+    connectedEdges.clear();
     for (const [key, edge] of previousEdges) {
       const { from, to } = edge.dataset;
-      const node = nodes.get(to);
-      if (!node) continue;
-      const incoming = dependencies(node);
-      if (from ? !incoming.includes(from) : incoming.length) continue;
+      const info = nodeInfo.get(to);
+      if (!info) continue;
+      if (from ? !info.after.includes(from) : info.after.length) continue;
       edges.set(key, edge);
-      svg.append(edge);
+      graphSvg.append(edge);
+      registerEdge(edge, from, to);
     }
-    const oldSummary = main.querySelector('#detail > .summary');
+    const detail = main.querySelector('#detail');
+    const oldSummary = detail.querySelector(':scope > .summary') ?? main.querySelector('#detail > .summary');
     if (oldSummary) {
       const update = document.createElement('div');
       update.className = 'stage-update';
@@ -362,12 +483,34 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       oldSummary.hidden = false;
       update.append(document.createElement('h3'), oldSummary);
     }
+    const assigneeWrap = detail.querySelector('.detail-assignee');
+    const updateWrap = detail.querySelector('.stage-update');
+    const historyWrap = detail.querySelector('.attempt-history');
+    detailRefs = {
+      detail,
+      title: detail.querySelector('h2'),
+      state: detail.querySelector('.state'),
+      assigneeWrap,
+      assigneeStrong: assigneeWrap?.querySelector('strong') ?? null,
+      updateWrap,
+      updateHeading: updateWrap.querySelector('h3'),
+      updateSummary: updateWrap.querySelector('.summary'),
+      historyWrap,
+      historyCount: historyWrap?.querySelector('.attempt-count') ?? null,
+      historyList: historyWrap?.querySelector('ol') ?? null,
+      relations: detail.querySelector('dl'),
+      upstream: detail.querySelector('.upstream'),
+      downstream: detail.querySelector('.downstream'),
+    };
     mountTasks(previousNodes);
-    selectNode(nodes.get(preferredStep)
-      ?? graph.querySelector('.in_progress, .verifying')
-      ?? graph.querySelector('.failed, .blocked')
-      ?? graph.querySelector('.pending')
-      ?? [...nodes.values()].at(-1));
+    let firstActive, firstAlert, firstPending, lastNode;
+    for (const node of nodes.values()) {
+      if (!firstActive && isActive(node)) firstActive = node;
+      else if (!firstAlert && (node.classList.contains('failed') || node.classList.contains('blocked'))) firstAlert = node;
+      else if (!firstPending && node.classList.contains('pending')) firstPending = node;
+      lastNode = node;
+    }
+    selectNode(nodes.get(preferredStep) ?? firstActive ?? firstAlert ?? firstPending ?? lastNode);
     graphObserver.observe(graph);
     graphObserver.observe(graph.parentElement);
     for (const node of nodes.values()) graphObserver.observe(node);
@@ -377,45 +520,48 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const changedStep = selected?.dataset.step !== node.dataset.step;
     if (selected !== node) {
       selected?.setAttribute('aria-pressed', 'false');
-      taskButtons.get(selected?.dataset.step)?.setAttribute('aria-pressed', 'false');
+      if (selected) taskButtons.get(selected.dataset.step)?.setAttribute('aria-pressed', 'false');
       selected = node;
       selected.setAttribute('aria-pressed', 'true');
       taskButtons.get(selected.dataset.step)?.setAttribute('aria-pressed', 'true');
-      for (const edge of edges.values()) {
-        edge.classList.toggle('connected', edge.dataset.from === selected.dataset.step || edge.dataset.to === selected.dataset.step);
+      for (const edge of connectedEdges) edge.classList.remove('connected');
+      connectedEdges.clear();
+      const attached = edgesByStep.get(selected.dataset.step);
+      if (attached) {
+        for (const edge of attached) {
+          edge.classList.add('connected');
+          connectedEdges.add(edge);
+        }
       }
     }
-    updateInspector(changedStep);
+    updateInspector(changedStep, changedStep);
   }
 
-  function updateInspector(changedStep = false) {
-    const detail = main.querySelector('#detail');
-    setAttribute(detail, 'class', 'detail ' + selected.classList[1]);
-    const before = dependencies(selected).map(id => nodes.get(id));
-    const after = [...nodes.values()].filter(candidate => dependencies(candidate).includes(selected.dataset.step));
-    setText(detail.querySelector('h2'), nodeName(selected));
-    setText(detail.querySelector('.state'), selected.querySelector('.state').textContent);
-    const worker = selected.querySelector('.node-assignee');
-    const assignee = worker?.title || worker?.textContent || '';
-    const assigneeDetail = detail.querySelector('.detail-assignee');
-    if (assigneeDetail) {
-      setText(assigneeDetail.querySelector('strong'), assignee);
-      if (assigneeDetail.hidden !== !assignee) assigneeDetail.hidden = !assignee;
-    }
-    const update = detail.querySelector('.stage-update');
+  function updateInspector(changedStep = false, updateRelations = false) {
+    const refs = detailRefs;
+    const info = nodeInfo.get(selected.dataset.step);
     const status = selected.classList[1];
-    const finished = ['completed', 'failed', 'blocked', 'cancelled'].includes(status);
+    setAttribute(refs.detail, 'class', 'detail ' + status);
+    setText(refs.title, info.nameEl.textContent);
+    setText(refs.state, info.stateEl.textContent);
+    const worker = info.assigneeEl;
+    const assignee = worker?.title || worker?.textContent || '';
+    if (refs.assigneeWrap) {
+      setText(refs.assigneeStrong, assignee);
+      if (refs.assigneeWrap.hidden !== !assignee) refs.assigneeWrap.hidden = !assignee;
+    }
+    const finished = status === 'completed' || status === 'failed' || status === 'blocked' || status === 'cancelled';
     const { progress, result, detail: description } = selected.dataset;
     const message = finished ? result : isActive(selected) ? progress : '';
     const text = message || description;
     const label = finished ? { completed: '결과', failed: '실패 원인', blocked: '막힌 이유', cancelled: '중단 사유' }[status]
       : status === 'pending' ? '예정 작업' : '최근 진행';
-    setText(update.querySelector('h3'), label);
-    setText(update.querySelector('.summary'), text || (status === 'completed' ? '기록된 결과가 없습니다.' : ''));
+    setText(refs.updateHeading, label);
+    setText(refs.updateSummary, text || (status === 'completed' ? '기록된 결과가 없습니다.' : ''));
     const updateHidden = !text && status !== 'completed';
-    if (update.hidden !== updateHidden) update.hidden = updateHidden;
-    setAttribute(update, 'data-kind', message ? (finished ? 'result' : 'progress') : '');
-    const history = detail.querySelector('.attempt-history');
+    if (refs.updateWrap.hidden !== updateHidden) refs.updateWrap.hidden = updateHidden;
+    setAttribute(refs.updateWrap, 'data-kind', message ? (finished ? 'result' : 'progress') : '');
+    const history = refs.historyWrap;
     if (history) {
       if (changedStep) history.open = false;
       const record = selected.dataset.history || '[]';
@@ -423,29 +569,33 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         const attempts = JSON.parse(record);
         history.dataset.record = record;
         history.hidden = attempts.length === 0;
-        history.querySelector('.attempt-count').textContent = attempts.length;
-        history.querySelector('ol').replaceChildren(...attempts.reverse().map(attempt => {
+        refs.historyCount.textContent = attempts.length;
+        refs.historyList.replaceChildren(...attempts.reverse().map(attempt => {
           const item = document.createElement('li');
           const title = document.createElement('strong');
-          const worker = [...new Set([attempt.assignee_task, attempt.assignee].filter(Boolean))].join(' · ');
-          title.textContent = [`${attempt.attempt}차 시도`, attempt.state, worker].filter(Boolean).join(' · ');
+          const workerLabel = [...new Set([attempt.assignee_task, attempt.assignee].filter(Boolean))].join(' · ');
+          title.textContent = [`${attempt.attempt}차 시도`, attempt.state, workerLabel].filter(Boolean).join(' · ');
           item.append(title);
           if (attempt.summary) {
-            const text = document.createElement('p');
-            text.textContent = attempt.summary;
-            item.append(text);
+            const summaryText = document.createElement('p');
+            summaryText.textContent = attempt.summary;
+            item.append(summaryText);
           }
           return item;
         }));
       }
     }
-    const relations = detail.querySelector('dl');
-    const relationsHidden = !before.length && !after.length;
-    if (relations.hidden !== relationsHidden) relations.hidden = relationsHidden;
-    for (const [direction, related] of [['.upstream', before], ['.downstream', after]]) {
-      const row = detail.querySelector(direction);
-      setText(row, related.map(nodeName).join(' · '));
-      if (row.parentElement.hidden !== !related.length) row.parentElement.hidden = !related.length;
+    if (updateRelations) {
+      const before = info.after;
+      const after = info.downstream;
+      const relationsHidden = !before.length && !after.length;
+      if (refs.relations.hidden !== relationsHidden) refs.relations.hidden = relationsHidden;
+      const upText = before.length ? before.map(id => nodeInfo.get(id).nameEl.textContent).join(' · ') : '';
+      setText(refs.upstream, upText);
+      if (refs.upstream.parentElement.hidden !== !before.length) refs.upstream.parentElement.hidden = !before.length;
+      const downText = after.length ? after.map(id => nodeInfo.get(id).nameEl.textContent).join(' · ') : '';
+      setText(refs.downstream, downText);
+      if (refs.downstream.parentElement.hidden !== !after.length) refs.downstream.parentElement.hidden = !after.length;
     }
   }
 
@@ -459,6 +609,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let motionPausedAt;
   let statusPausedTime = 0;
   const motionNodes = new Map();
+  const animatingNodes = new Set();
+  const dirtyMotionNodes = new Set();
   const completingEdges = new Map();
   const desktopMotion = desktopApp;
 
@@ -479,6 +631,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       group, maskId, reveal: halves(mask, 'workflow-outline-reveal'),
       dash: svgPart(group, 'path', {class: 'workflow-outline-dash'}),
       solid: halves(group, 'workflow-outline-done'),
+      loop: '', blueVisible: undefined, masked: false,
     };
   }
 
@@ -491,6 +644,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   }
 
   function paintTrace(path, amount) {
+    if (path._trace === amount) return;
+    path._trace = amount;
     path.style.visibility = amount > 0 ? '' : 'hidden';
     path.style.strokeDashoffset = String(1 - amount);
   }
@@ -506,9 +661,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const upper = `${start} V ${y + r} Q ${x} ${y} ${x + r} ${y} H ${right - r} Q ${right} ${y} ${right} ${y + r} V ${mid}`;
     const lower = `${start} V ${bottom - r} Q ${x} ${bottom} ${x + r} ${bottom} H ${right - r} Q ${right} ${bottom} ${right} ${bottom - r} V ${mid}`;
     const loop = `${upper} V ${bottom - r} Q ${right} ${bottom} ${right - r} ${bottom} H ${x + r} Q ${x} ${bottom} ${x} ${bottom - r} Z`;
-    if (record.dash.getAttribute('d') !== loop) {
+    if (record.loop !== loop) {
+      record.loop = loop;
       record.dash.setAttribute('d', loop);
-      const length = record.dash.getTotalLength();
+      const length = 2 * ((right - x - 2 * r) + (bottom - y - 2 * r)) + 4 * r * quadCornerFactor;
       const period = length / Math.max(1, Math.round(length / 10));
       record.dash.style.strokeDasharray = `${period * .56} ${period * .44}`;
       record.dash.style.setProperty('--dash-distance', `${-period}px`);
@@ -520,7 +676,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
   }
 
-  function collectStatusMotion(bounds, zoom) {
+  function collectStatusMotion(bounds, zoom, nodeBoxes) {
     const available = desktopMotion();
     graph.classList.toggle('workflow-pc-motion', available);
     if (!available) {
@@ -536,30 +692,52 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     motionLayer.classList.toggle('paused', !motionEnabled());
     const now = statusTime();
     const current = new Map();
-    for (const [id, node] of nodes) {
+    for (const [id, info] of nodeInfo) {
+      const node = info.node;
       const state = isActive(node) ? 'active' : node.classList.contains('completed') ? 'completed' : 'other';
-      const key = JSON.stringify([node.dataset.attempt, nodeName(node), node.dataset.wave, node.dataset.after]);
+      const attempt = node.dataset.attempt;
+      const name = info.nameEl.textContent;
+      const wave = node.dataset.wave;
+      const afterAttr = node.dataset.after;
       const previous = motionNodes.get(id);
-      const sameStage = previous?.key === key;
-      const record = sameStage ? previous : {key};
-      if (!sameStage) previous?.group?.remove();
+      const sameStage = previous && previous.attempt === attempt && previous.name === name
+        && previous.wave === wave && previous.afterAttr === afterAttr;
+      const record = sameStage ? previous : { attempt, name, wave, afterAttr };
+      if (!sameStage && previous) {
+        previous.group?.remove();
+        animatingNodes.delete(previous);
+        dirtyMotionNodes.delete(previous);
+      }
       if (record.state !== state) {
         record.completedAt = state === 'completed' && record.state === 'active' && motionEnabled() ? now : undefined;
-        record.wrapDelay = record.completedAt !== undefined && dependencies(node).some(id => nodes.get(id)?.classList.contains('completed'))
+        record.wrapDelay = record.completedAt !== undefined && info.after.some(depId => nodes.get(depId)?.classList.contains('completed'))
           ? completionTravel : 0;
         record.startedAt = state === 'active' && previous && motionEnabled() ? now : undefined;
         record.state = state;
+        dirtyMotionNodes.add(record);
       }
       if (state !== 'other') {
-        if (!record.group) Object.assign(record, motionOutline(id));
-        placeOutline(record, node.getBoundingClientRect(), bounds, zoom);
+        if (!record.group) {
+          Object.assign(record, motionOutline(id));
+          dirtyMotionNodes.add(record);
+        }
+        placeOutline(record, nodeBoxes.get(id), bounds, zoom);
+        if (record.completedAt !== undefined || record.startedAt !== undefined) animatingNodes.add(record);
       } else if (record.group) {
         record.group.remove();
         record.group = undefined;
+        animatingNodes.delete(record);
+        dirtyMotionNodes.delete(record);
       }
       current.set(id, record);
     }
-    for (const [id, record] of motionNodes) if (!current.has(id)) record.group?.remove();
+    for (const [id, record] of motionNodes) {
+      if (!current.has(id)) {
+        record.group?.remove();
+        animatingNodes.delete(record);
+        dirtyMotionNodes.delete(record);
+      }
+    }
     motionNodes.clear();
     for (const [id, record] of current) motionNodes.set(id, record);
     completingEdges.clear();
@@ -572,17 +750,24 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     motionLayer = undefined;
     motionGraph = undefined;
     motionNodes.clear();
+    animatingNodes.clear();
+    dirtyMotionNodes.clear();
     completingEdges.clear();
   }
 
   function finishEdgeCompletion(edge) {
     if (!edge.classList.contains('completing')) return;
     edge.classList.remove('completing');
-    const line = edge.querySelector('.settled-line');
+    const meta = edgeParts.get(edge);
+    const line = meta?.line ?? edge.querySelector('.settled-line');
     line.removeAttribute('pathLength');
+    line._trace = undefined;
     line.style.removeProperty('visibility');
     line.style.removeProperty('stroke-dashoffset');
-    edge.querySelectorAll('.flow').forEach(dash => dash.remove());
+    if (meta?.hasFlow || !meta) {
+      edge.querySelectorAll('.flow').forEach(dash => dash.remove());
+      if (meta) meta.hasFlow = false;
+    }
   }
 
   function settleStatusMotion() {
@@ -595,43 +780,80 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       motionPausedAt = undefined;
     }
     motionLayer.classList.toggle('paused', !motionEnabled());
-    if (reduceMotion.matches) for (const record of motionNodes.values()) {
-      record.completedAt = record.startedAt = undefined;
+    if (reduceMotion.matches) {
+      for (const record of animatingNodes) {
+        record.completedAt = record.startedAt = undefined;
+        dirtyMotionNodes.add(record);
+      }
+      animatingNodes.clear();
     }
-    function paint(now) {
+    function paintRecord(record, now) {
+      if (!record.group) {
+        animatingNodes.delete(record);
+        return false;
+      }
+      const wrapping = record.completedAt !== undefined;
+      const progress = wrapping ? motionFraction(now, record.completedAt + record.wrapDelay, completionWrap) : 1;
+      const done = record.state === 'completed';
+      for (const path of record.solid) paintTrace(path, done ? progress : 0);
+      const revealAt = record.startedAt;
+      const reveal = revealAt === undefined ? 1 : motionFraction(now, revealAt, nextWrap);
+      const blueVisible = done ? wrapping && progress < 1 : reveal > 0;
+      if (record.blueVisible !== blueVisible) {
+        record.blueVisible = blueVisible;
+        record.dash.style.visibility = blueVisible ? '' : 'hidden';
+        record.dash.style.animationPlayState = blueVisible ? '' : 'paused';
+      }
+      let active = false;
+      if (!done && reveal < 1) {
+        if (!record.masked) {
+          record.dash.setAttribute('mask', `url(#${record.maskId})`);
+          record.masked = true;
+        }
+        for (const path of record.reveal) paintTrace(path, reveal);
+        active = true;
+      } else {
+        record.startedAt = undefined;
+        if (record.masked) {
+          record.dash.removeAttribute('mask');
+          record.masked = false;
+        }
+      }
+      if (wrapping && progress < 1) active = true;
+      else if (wrapping) record.completedAt = undefined;
+      if (!active) animatingNodes.delete(record);
+      return active;
+    }
+    function paint(now, includeDirty) {
       statusFrame = undefined;
       let again = false;
       for (const [edge, start] of completingEdges) {
         const amount = reduceMotion.matches ? 1 : motionFraction(now, start, completionTravel);
         if (amount < 1) {
-          paintTrace(edge.querySelector('.settled-line'), amount);
+          const line = edgeParts.get(edge)?.line ?? edge.querySelector('.settled-line');
+          paintTrace(line, amount);
           again = true;
         } else {
           finishEdgeCompletion(edge);
           completingEdges.delete(edge);
         }
       }
-      for (const record of motionNodes.values()) {
-        if (!record.group) continue;
-        const wrapping = record.completedAt !== undefined;
-        const progress = wrapping ? motionFraction(now, record.completedAt + record.wrapDelay, completionWrap) : 1;
-        const done = record.state === 'completed';
-        for (const path of record.solid) paintTrace(path, done ? progress : 0);
-        const revealAt = record.startedAt;
-        const reveal = revealAt === undefined ? 1 : motionFraction(now, revealAt, nextWrap);
-        const blueVisible = done ? wrapping && progress < 1 : reveal > 0;
-        record.dash.style.visibility = blueVisible ? '' : 'hidden';
-        record.dash.style.animationPlayState = blueVisible ? '' : 'paused';
-        if (!done && reveal < 1) {
-          setAttribute(record.dash, 'mask', `url(#${record.maskId})`);
-          for (const path of record.reveal) paintTrace(path, reveal);
-          again = true;
-        } else if (record.dash.hasAttribute('mask')) record.dash.removeAttribute('mask');
-        again ||= wrapping && progress < 1;
+      if (includeDirty && dirtyMotionNodes.size) {
+        for (const record of dirtyMotionNodes) {
+          if (paintRecord(record, now)) again = true;
+        }
+        dirtyMotionNodes.clear();
+        for (const record of animatingNodes) {
+          if (paintRecord(record, now)) again = true;
+        }
+      } else {
+        for (const record of animatingNodes) {
+          if (paintRecord(record, now)) again = true;
+        }
       }
-      if (again && motionEnabled()) statusFrame = requestAnimationFrame(() => paint(statusTime()));
+      if (again && motionEnabled()) statusFrame = requestAnimationFrame(() => paint(statusTime(), false));
     }
-    paint(statusTime());
+    paint(statusTime(), true);
   }
 
 
@@ -641,30 +863,36 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const edge = document.createElementNS(svgNamespace, 'g');
     edge.classList.add('edge');
     Object.assign(edge.dataset, {from, to});
-    for (const part of ['route', 'settled-line', 'tip']) {
-      const path = document.createElementNS(svgNamespace, 'path');
-      path.classList.add(part);
-      edge.append(path);
-    }
-    edge.querySelector('.tip').setAttribute('d', 'M -4.5 -3.5 L 0 0 L -4.5 3.5');
+    const route = document.createElementNS(svgNamespace, 'path');
+    route.classList.add('route');
+    const line = document.createElementNS(svgNamespace, 'path');
+    line.classList.add('settled-line');
+    const tip = document.createElementNS(svgNamespace, 'path');
+    tip.classList.add('tip');
+    tip.setAttribute('d', 'M -4.5 -3.5 L 0 0 L -4.5 3.5');
+    edge.append(route, line, tip);
     edges.set(key, edge);
     svg.append(edge);
+    registerEdge(edge, from, to, true);
     return edge;
   }
 
-  function positionDashes(edge, connector, entering) {
-    const route = edge.firstElementChild;
-    const flowing = edge.matches('.running, .completing');
-    const flow = edge.querySelector('.flow');
-    const line = edge.querySelector('.settled-line');
-    if (route.getAttribute('d') !== connector) {
+  function positionDashes(edge, connector, entering, flowing) {
+    const meta = edgeParts.get(edge);
+    const route = meta.route;
+    const line = meta.line;
+    if (meta.d !== connector) {
+      meta.d = connector;
       route.setAttribute('d', connector);
       line.setAttribute('d', connector);
       edge.style.setProperty('--route', `path("${connector}")`);
     }
-    if (!entering && flowing === Boolean(flow)) return;
-    edge.querySelectorAll('.flow').forEach(dash => dash.remove());
-    const tip = edge.querySelector('.tip');
+    if (!entering && flowing === meta.hasFlow) return;
+    if (meta.hasFlow) {
+      edge.querySelectorAll('.flow').forEach(dash => dash.remove());
+      meta.hasFlow = false;
+    }
+    const tip = meta.tip;
     tip.getAnimations().forEach(animation => animation.cancel());
     if (!flowing) return;
     const length = route.getTotalLength();
@@ -692,6 +920,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       });
       if (motionPaused) animation.pause();
     }
+    meta.hasFlow = true;
   }
 
   function drawEdge(svg, sourceId, id, node, connector, previousNode) {
@@ -706,18 +935,25 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (edge.dataset.attempt !== node.dataset.attempt) edge.dataset.attempt = node.dataset.attempt;
     edge.classList.toggle('lead', !source);
     edge.classList.toggle('waiting', node.classList.contains('pending'));
-    edge.classList.toggle('connected', selected === node || selected === source);
+    const isConnected = selected === node || selected === source;
+    edge.classList.toggle('connected', isConnected);
+    if (isConnected) connectedEdges.add(edge);
+    else connectedEdges.delete(edge);
     edge.classList.toggle('running', running);
     edge.classList.toggle('completed', completed);
+    let completing = false;
     if (source && completed && start !== undefined && !reduceMotion.matches && statusTime() < start + completionTravel) {
       if (!edge.classList.contains('completing')) {
         edge.classList.add('completing');
-        edge.querySelector('.settled-line').setAttribute('pathLength', '1');
-        edge.querySelector('.tip').getAnimations().forEach(animation => animation.cancel());
+        const meta = edgeParts.get(edge);
+        meta.line.setAttribute('pathLength', '1');
+        meta.line._trace = undefined;
+        meta.tip.getAnimations().forEach(animation => animation.cancel());
       }
       completingEdges.set(edge, start);
+      completing = true;
     } else finishEdgeCompletion(edge);
-    positionDashes(edge, connector, entering);
+    positionDashes(edge, connector, entering, running || completing);
   }
 
   function scheduleEdges() {
@@ -730,35 +966,48 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
 
   function drawEdges(previousNodes) {
     const viewport = graph.parentElement;
-    viewport.classList.toggle('can-pan', viewport.scrollWidth > viewport.clientWidth);
-    scheduleActiveStages();
+    // Batch all layout reads before DOM/SVG mutations to prevent forced synchronous reflows.
+    const canPan = viewport.scrollWidth > viewport.clientWidth;
+    const viewportRect = viewport.getBoundingClientRect();
     const bounds = graph.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     const zoom = Number(graph.style.zoom) || 1;
     const height = bounds.height / zoom;
-    const svg = graph.querySelector('.edges');
-    setAttribute(svg, 'viewBox', `0 0 ${bounds.width / zoom} ${height}`);
-    collectStatusMotion(bounds, zoom);
-    const rects = new Map([...nodes].map(([id, node]) => {
-      const rect = node.parentElement.getBoundingClientRect();
-      return [id, {
+    const wantMotion = desktopMotion();
+    const rects = new Map();
+    const nodeBoxes = wantMotion ? new Map() : null;
+    for (const [id, info] of nodeInfo) {
+      const rect = info.li.getBoundingClientRect();
+      rects.set(id, {
         left: (rect.left - bounds.left) / zoom,
         right: (rect.right - bounds.left) / zoom,
         top: (rect.top - bounds.top) / zoom,
         height: rect.height / zoom,
-      }];
-    }));
+      });
+      if (wantMotion && (isActive(info.node) || info.node.classList.contains('completed'))) {
+        nodeBoxes.set(id, info.node.getBoundingClientRect());
+      }
+    }
+    lastGraphRect = { w: bounds.width, h: bounds.height };
+    lastViewportRect = { w: viewportRect.width, h: viewportRect.height };
 
-    for (const [id, node] of nodes) {
+    viewport.classList.toggle('can-pan', canPan);
+    scheduleActiveStages();
+    setAttribute(graphSvg, 'viewBox', `0 0 ${bounds.width / zoom} ${height}`);
+    collectStatusMotion(bounds, zoom, nodeBoxes);
+
+    for (const [id, info] of nodeInfo) {
+      const node = info.node;
       const target = rects.get(id);
-      const incoming = dependencies(node);
+      const incoming = info.after;
       if (!incoming.length) {
         const x2 = target.left - 3;
         const y2 = target.top + target.height / 2;
         const stopX = x2 - 6;
-        drawEdge(svg, '', id, node, `M ${Math.max(3, stopX - 21)} ${y2} H ${x2}`, previousNodes?.get(id));
+        drawEdge(graphSvg, '', id, node, `M ${Math.max(3, stopX - 21)} ${y2} H ${x2}`, previousNodes?.get(id));
       }
-      incoming.forEach((sourceId, index) => {
+      for (let index = 0; index < incoming.length; index++) {
+        const sourceId = incoming[index];
         const source = rects.get(sourceId);
         const x1 = source.right;
         const y1 = source.top + source.height / 2;
@@ -767,18 +1016,18 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         const stopX = x2 - 7;
         const middle = (x1 + stopX) / 2;
         const skipWave = Number(node.dataset.wave) - Number(nodes.get(sourceId).dataset.wave) > 1;
-        const rail = height - 10;
-        const radius = Math.min(14, (rail - Math.max(y1, y2)) / 2);
-        const exit = x1 + radius;
-        const entry = stopX - radius;
-        const connector = skipWave
-          ? `M ${x1} ${y1} Q ${exit} ${y1} ${exit} ${y1 + radius}
-             V ${rail - radius} Q ${exit} ${rail} ${exit + radius} ${rail}
-             H ${entry - radius} Q ${entry} ${rail} ${entry} ${rail - radius}
-             V ${y2 + radius} Q ${entry} ${y2} ${stopX} ${y2}`
-          : `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${stopX} ${y2}`;
-        drawEdge(svg, sourceId, id, node, `${connector.replace(/\s+/g, ' ')} H ${x2}`, previousNodes?.get(id));
-      });
+        let connector;
+        if (skipWave) {
+          const rail = height - 10;
+          const radius = Math.min(14, (rail - Math.max(y1, y2)) / 2);
+          const exit = x1 + radius;
+          const entry = stopX - radius;
+          connector = `M ${x1} ${y1} Q ${exit} ${y1} ${exit} ${y1 + radius} V ${rail - radius} Q ${exit} ${rail} ${exit + radius} ${rail} H ${entry - radius} Q ${entry} ${rail} ${entry} ${rail - radius} V ${y2 + radius} Q ${entry} ${y2} ${stopX} ${y2} H ${x2}`;
+        } else {
+          connector = `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${stopX} ${y2} H ${x2}`;
+        }
+        drawEdge(graphSvg, sourceId, id, node, connector, previousNodes?.get(id));
+      }
     }
     settleStatusMotion();
   }
@@ -805,10 +1054,16 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   }
 
   function setGraphZoom(zoom) {
+    if (zoom >= 1) {
+      if (!graph.style.zoom && !graph.style.inlineSize && !graph.style.minInlineSize) return;
+      graph.style.zoom = '';
+      graph.style.inlineSize = '';
+      graph.style.minInlineSize = '';
+      return;
+    }
     graph.style.zoom = '';
     graph.style.inlineSize = '';
     graph.style.minInlineSize = '';
-    if (zoom >= 1) return;
     // Lock the layout width so zoom does not redistribute the spare space between waves.
     graph.style.inlineSize = `${graph.getBoundingClientRect().width}px`;
     graph.style.minInlineSize = '0';
@@ -832,41 +1087,78 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (activeStagesFrame !== undefined) return;
     activeStagesFrame = requestAnimationFrame(() => {
       activeStagesFrame = undefined;
+      if (!activeList.length) {
+        if (!activeStages.hidden) {
+          if (document.activeElement === activeStages) headerRefs.followToggle?.focus({preventScroll: true});
+          activeStages.hidden = true;
+        }
+        return;
+      }
       const viewport = graph.parentElement.getBoundingClientRect();
-      const active = [...nodes.values()].filter(isActive);
       const outside = [0, 0, 0, 0];
-      for (const node of active) {
+      for (const node of activeList) {
         const bounds = node.getBoundingClientRect();
         if (bounds.left < viewport.left - 1) outside[0]++;
         if (bounds.right > viewport.right + 1) outside[1]++;
         if (bounds.top < viewport.top - 1) outside[2]++;
         if (bounds.bottom > viewport.bottom + 1) outside[3]++;
       }
-      const visible = outside.some(Boolean);
-      const choices = visible ? active.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeName(node)}`]) : [];
-      const choiceKey = JSON.stringify([outside, choices]);
-      if (choiceKey !== activeChoices) {
-        const [left, right, above, below] = outside;
-        const hint = [left && `← ${left}`, right && `${right} →`, above && `↑ ${above}`, below && `${below} ↓`].filter(Boolean).join(' ');
-        activeStages.replaceChildren(new Option(hint, ''), ...choices.map(([id, label]) => new Option(label, id)));
-        activeChoices = choiceKey;
+      const visible = outside[0] || outside[1] || outside[2] || outside[3];
+      if (visible) {
+        const choices = activeList.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeInfo.get(node.dataset.step).nameEl.textContent}`]);
+        const choiceKey = `${outside.join(',')}|${choices.map(c => c[0] + ':' + c[1]).join('|')}`;
+        if (choiceKey !== activeChoices) {
+          const [left, right, above, below] = outside;
+          const hint = [left && `← ${left}`, right && `${right} →`, above && `↑ ${above}`, below && `${below} ↓`].filter(Boolean).join(' ');
+          activeStages.replaceChildren(new Option(hint, ''), ...choices.map(([id, label]) => new Option(label, id)));
+          activeChoices = choiceKey;
+        }
+      } else {
+        if (document.activeElement === activeStages) headerRefs.followToggle?.focus({preventScroll: true});
       }
-      if (!visible && document.activeElement === activeStages) main.querySelector('.follow-toggle')?.focus({preventScroll: true});
       activeStages.hidden = !visible;
+    });
+  }
+
+  function scheduleFollowCurrentWork() {
+    if (followFrame !== undefined) return;
+    followFrame = requestAnimationFrame(() => {
+      followFrame = undefined;
+      followCurrentWork();
     });
   }
 
   function followCurrentWork(preferred, move = true) {
     const viewport = graph.parentElement;
-    const ordered = [...nodes.values()];
-    const active = ordered.filter(isActive);
+    const active = activeList;
     let target = selected;
     const autoFollowing = following && !viewport.contains(document.activeElement);
     if (autoFollowing) {
       const current = isActive(preferred) ? preferred : isActive(selected) ? selected : active.at(-1);
-      const required = current ? null : new Set(ordered.filter(node => node.classList.contains('pending')).flatMap(dependencies));
-      const blocker = required && ordered.findLast(node => required.has(node.dataset.step) && node.matches('.failed, .blocked'));
-      target = current ?? blocker ?? (ordered.every(isSettled) ? ordered.at(-1) : selected);
+      if (current) {
+        target = current;
+      } else {
+        const required = new Set();
+        let allSettled = true;
+        let lastNode = selected;
+        for (const info of nodeInfo.values()) {
+          const node = info.node;
+          lastNode = node;
+          if (node.classList.contains('pending')) {
+            allSettled = false;
+            for (const depId of info.after) required.add(depId);
+          } else if (!isSettled(node)) {
+            allSettled = false;
+          }
+        }
+        let blocker;
+        if (required.size) {
+          for (const [id, node] of nodes) {
+            if (required.has(id) && (node.classList.contains('failed') || node.classList.contains('blocked'))) blocker = node;
+          }
+        }
+        target = blocker ?? (allSettled ? lastNode : selected);
+      }
     }
     const canFollow = autoFollowing && (move || target !== selected);
     const previousZoom = graph.style.zoom;
@@ -887,7 +1179,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
 
   function setFollowing(value) {
     following = value;
-    const control = main.querySelector('.follow-toggle');
+    const control = headerRefs?.followToggle ?? main.querySelector('.follow-toggle');
     if (!control) return;
     control.setAttribute('aria-pressed', String(following));
     control.title = following ? '자동 따라가기 켜짐' : '현재 작업으로 돌아가 자동 따라가기 켜기';
@@ -902,7 +1194,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   }
 
   function syncMotionControl() {
-    const button = main.querySelector('.motion-toggle');
+    const button = headerRefs?.motionToggle ?? main.querySelector('.motion-toggle');
     button.setAttribute('aria-pressed', String(motionPaused));
     button.title = motionPaused ? '모션 다시 시작' : '모션 일시 정지';
     button.setAttribute('aria-label', button.title);
@@ -913,15 +1205,122 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     settleStatusMotion();
   }
 
+  function patchNode(info, update) {
+    const node = info.node;
+    const stateChanged = node.className !== update.className;
+    const attemptChanged = node.dataset.attempt !== update.dataset.attempt;
+    const restarted = isRestart(node, update);
+    if (stateChanged) node.className = update.className;
+    let detailChanged = stateChanged;
+    for (const field of ['detail', 'progress', 'result', 'history']) {
+      const value = update.dataset[field] ?? '';
+      if ((node.dataset[field] ?? '') === value) continue;
+      node.dataset[field] = value;
+      detailChanged = true;
+    }
+    if (attemptChanged && update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
+    const nextParts = nodeParts(update);
+    const nameChanged = setText(info.nameEl, nextParts.nameEl.textContent);
+    const stateTextChanged = setText(info.stateEl, nextParts.stateEl.textContent);
+    const assignee = info.assigneeEl;
+    const nextAssignee = nextParts.assigneeEl;
+    if (assignee && nextAssignee) {
+      const workerChanged = setText(assignee, nextAssignee.textContent);
+      const titleChanged = assignee.title !== nextAssignee.title;
+      if (titleChanged) assignee.title = nextAssignee.title;
+      detailChanged ||= workerChanged || titleChanged;
+    } else if (assignee || nextAssignee) {
+      node.querySelector('.node-meta, .state').replaceWith(update.querySelector('.node-meta, .state'));
+      const refreshed = nodeParts(node);
+      info.stateEl = refreshed.stateEl;
+      info.assigneeEl = refreshed.assigneeEl;
+      detailChanged = true;
+    }
+    if (info.srEl && nextParts.srEl) setText(info.srEl, nextParts.srEl.textContent);
+    if (stateChanged || nameChanged || stateTextChanged) syncTaskButton(info);
+    if (stateChanged && motionEnabled()) {
+      node.animate([{boxShadow: '0 0 0 2px var(--accent)'}, {boxShadow: '0 0 0 0px transparent'}], {duration: 360, easing: 'ease-out'});
+    }
+    return {
+      stateChanged, attemptChanged, restarted, nameChanged,
+      activeNameChanged: nameChanged && isActive(node),
+      inspectorChanged: nameChanged || (node === selected && (detailChanged || stateTextChanged)),
+    };
+  }
+
+  function rebuildActiveList() {
+    activeList = [];
+    for (const node of nodes.values()) if (isActive(node)) activeList.push(node);
+  }
+
+  function tryPatchSingleNode(prevMain, nextMain) {
+    const minLen = Math.min(prevMain.length, nextMain.length);
+    const step = 512;
+    let start = 0;
+    while (start + step <= minLen && prevMain.slice(start, start + step) === nextMain.slice(start, start + step)) start += step;
+    while (start < minLen && prevMain.charCodeAt(start) === nextMain.charCodeAt(start)) start++;
+    if (start === prevMain.length && start === nextMain.length) return true;
+    let endPrev = prevMain.length;
+    let endNext = nextMain.length;
+    while (endPrev - step >= start && endNext - step >= start
+      && prevMain.slice(endPrev - step, endPrev) === nextMain.slice(endNext - step, endNext)) {
+      endPrev -= step;
+      endNext -= step;
+    }
+    while (endPrev > start && endNext > start && prevMain.charCodeAt(endPrev - 1) === nextMain.charCodeAt(endNext - 1)) {
+      endPrev--;
+      endNext--;
+    }
+    const liStart = prevMain.lastIndexOf('<li>', start);
+    if (liStart === -1) return false;
+    const prevLiEnd = prevMain.indexOf('</li>', endPrev);
+    const nextLiEnd = nextMain.indexOf('</li>', endNext);
+    if (prevLiEnd === -1 || nextLiEnd === -1) return false;
+    if (prevMain.indexOf('</li>', liStart) !== prevLiEnd || nextMain.indexOf('</li>', liStart) !== nextLiEnd) return false;
+    const prevNested = prevMain.indexOf('<li', liStart + 4);
+    const nextNested = nextMain.indexOf('<li', liStart + 4);
+    if ((prevNested !== -1 && prevNested < prevLiEnd) || (nextNested !== -1 && nextNested < nextLiEnd)) return false;
+
+    const prevSlice = prevMain.slice(liStart, prevLiEnd + 5);
+    const nextSlice = nextMain.slice(liStart, nextLiEnd + 5);
+    fragTemplate.innerHTML = nextSlice;
+    const li = fragTemplate.content.firstElementChild;
+    const update = li?.firstElementChild;
+    if (!li || li.tagName !== 'LI' || !update?.classList.contains('node')) return false;
+    const id = update.dataset.step;
+    const info = nodeInfo.get(id);
+    if (!info || !prevSlice.includes(`data-step="${id}"`)) return false;
+    if (info.node.dataset.after !== update.dataset.after || info.node.dataset.wave !== update.dataset.wave) return false;
+
+    const delta = patchNode(info, update);
+    if (delta.stateChanged) rebuildActiveList();
+    if (delta.inspectorChanged) updateInspector(false, delta.nameChanged);
+    if (delta.stateChanged || delta.attemptChanged) {
+      followCurrentWork(delta.restarted ? info.node : undefined);
+      scheduleEdges();
+    } else if (delta.activeNameChanged) {
+      followCurrentWork(undefined, false);
+    }
+    return true;
+  }
+
   function updateGraph(next) {
     const incoming = indexNodes(next);
-    const sameTurn = main.querySelector('.top').dataset.workflowTurn === next.querySelector('.top').dataset.workflowTurn;
-    const sameTopology = sameTurn && Boolean(main.querySelector('.follow-toggle')) === Boolean(next.querySelector('.follow-toggle'))
-      && Boolean(main.querySelector('.detail-assignee')) === Boolean(next.querySelector('.detail-assignee'))
-      && incoming.size === nodes.size && [...incoming].every(([id, node]) => {
-      const current = nodes.get(id);
-      return current && current.dataset.after === node.dataset.after && current.dataset.wave === node.dataset.wave;
-    });
+    const nextTop = next.querySelector('.top');
+    const sameTurn = headerRefs.top.dataset.workflowTurn === nextTop.dataset.workflowTurn;
+    let sameTopology = sameTurn
+      && Boolean(headerRefs.followToggle) === Boolean(next.querySelector('.follow-toggle'))
+      && Boolean(detailRefs.assigneeWrap) === Boolean(next.querySelector('.detail-assignee'))
+      && incoming.size === nodes.size;
+    if (sameTopology) {
+      for (const [id, node] of incoming) {
+        const current = nodes.get(id);
+        if (!current || current.dataset.after !== node.dataset.after || current.dataset.wave !== node.dataset.wave) {
+          sameTopology = false;
+          break;
+        }
+      }
+    }
     if (!sameTopology) {
       endPan();
       const { scrollLeft, scrollTop } = graph.parentElement;
@@ -931,18 +1330,22 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const control = ['.viewport', '.follow-toggle', '.motion-toggle', '.active-stages', '.attempt-history summary']
         .find(selector => main.contains(focused) && focused.matches(selector));
       const selectedStep = selected.dataset.step;
-      const historyWasOpen = main.querySelector('.attempt-history')?.open;
+      const historyWasOpen = detailRefs.historyWrap?.open;
       const previousNodes = sameTurn ? nodes : undefined;
-      const shouldFollow = !sameTurn || !incoming.has(selectedStep) || [...incoming].some(([id, node]) => {
+      let shouldFollow = !sameTurn || !incoming.has(selectedStep);
+      let restarted;
+      for (const [id, node] of incoming) {
         const previous = previousNodes?.get(id);
-        return previous ? previous.className !== node.className || previous.dataset.attempt !== node.dataset.attempt : !node.classList.contains('pending');
-      });
-      const restarted = [...incoming.values()].findLast(node => isRestart(previousNodes?.get(node.dataset.step), node));
+        if (!shouldFollow && (previous ? previous.className !== node.className || previous.dataset.attempt !== node.dataset.attempt : !node.classList.contains('pending'))) {
+          shouldFollow = true;
+        }
+        if (isRestart(previous, node)) restarted = node;
+      }
       main.replaceWith(next);
       main = next;
       mount(sameTurn ? selectedStep : undefined, sameTurn ? edges : undefined, previousNodes);
       setFollowing(following);
-      const history = main.querySelector('.attempt-history');
+      const history = detailRefs.historyWrap;
       const sameSelection = sameTurn && selected.dataset.step === selectedStep;
       if (sameSelection && history && !history.hidden) history.open = historyWasOpen;
       if (sameTurn) {
@@ -959,56 +1362,29 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       return;
     }
 
-    for (const selector of ['h1', '.top p', '.top span']) setText(main.querySelector(selector), next.querySelector(selector).textContent);
-    const progress = main.querySelector('progress');
+    setText(headerRefs.h1, next.querySelector('h1').textContent);
+    setText(headerRefs.topP, nextTop.querySelector('p').textContent);
+    setText(headerRefs.topSpan, nextTop.querySelector('span').textContent);
     const nextProgress = next.querySelector('progress');
-    if (progress.max !== nextProgress.max) progress.max = nextProgress.max;
-    if (progress.value !== nextProgress.value) progress.value = nextProgress.value;
+    if (headerRefs.progress.max !== nextProgress.max) headerRefs.progress.max = nextProgress.max;
+    if (headerRefs.progress.value !== nextProgress.value) headerRefs.progress.value = nextProgress.value;
     let statusesChanged = false;
     let attemptsChanged = false;
     let inspectorChanged = false;
+    let namesChanged = false;
     let activeNameChanged = false;
     let restarted;
-    for (const [id, node] of nodes) {
-      const update = incoming.get(id);
-      const stateChanged = node.className !== update.className;
-      const attemptChanged = node.dataset.attempt !== update.dataset.attempt;
-      if (isRestart(node, update)) restarted = node;
-      if (stateChanged) node.className = update.className;
-      statusesChanged ||= stateChanged;
-      attemptsChanged ||= attemptChanged;
-      let detailChanged = stateChanged;
-      for (const field of ['detail', 'progress', 'result', 'history']) {
-        const value = update.dataset[field] ?? '';
-        if ((node.dataset[field] ?? '') === value) continue;
-        node.dataset[field] = value;
-        detailChanged = true;
-      }
-      if (attemptChanged && update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
-      const nameChanged = setText(node.querySelector('.node-name'), nodeName(update));
-      activeNameChanged ||= nameChanged && isActive(node);
-      const stateTextChanged = setText(node.querySelector('.state'), update.querySelector('.state').textContent);
-      const assignee = node.querySelector('.node-assignee');
-      const nextAssignee = update.querySelector('.node-assignee');
-      if (assignee && nextAssignee) {
-        const workerChanged = setText(assignee, nextAssignee.textContent);
-        const titleChanged = assignee.title !== nextAssignee.title;
-        if (titleChanged) assignee.title = nextAssignee.title;
-        detailChanged ||= workerChanged || titleChanged;
-      } else if (assignee || nextAssignee) {
-        node.querySelector('.node-meta, .state').replaceWith(update.querySelector('.node-meta, .state'));
-        detailChanged = true;
-      }
-      const description = node.parentElement.querySelector('.sr-only');
-      const nextDescription = update.parentElement.querySelector('.sr-only');
-      if (description && nextDescription) setText(description, nextDescription.textContent);
-      syncTaskButton(id, node);
-      inspectorChanged ||= nameChanged || (node === selected && (detailChanged || stateTextChanged));
-      if (stateChanged && motionEnabled()) {
-        node.animate([{boxShadow: '0 0 0 2px var(--accent)'}, {boxShadow: '0 0 0 0px transparent'}], {duration: 360, easing: 'ease-out'});
-      }
+    for (const [id, info] of nodeInfo) {
+      const delta = patchNode(info, incoming.get(id));
+      if (delta.restarted) restarted = info.node;
+      statusesChanged ||= delta.stateChanged;
+      attemptsChanged ||= delta.attemptChanged;
+      namesChanged ||= delta.nameChanged;
+      activeNameChanged ||= delta.activeNameChanged;
+      inspectorChanged ||= delta.inspectorChanged;
     }
-    if (inspectorChanged) updateInspector();
+    if (statusesChanged) rebuildActiveList();
+    if (inspectorChanged) updateInspector(false, namesChanged);
     if (statusesChanged || attemptsChanged) followCurrentWork(restarted);
     else if (activeNameChanged) followCurrentWork(undefined, false);
     if (statusesChanged || attemptsChanged) scheduleEdges();
@@ -1102,14 +1478,14 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       setFollowing(!following);
       if (following) {
         followControl.focus({preventScroll: true});
-        followCurrentWork([...nodes.values()].findLast(isActive));
+        followCurrentWork(activeList.at(-1));
       }
     }
   });
 
   document.addEventListener('focusout', event => {
-    const viewport = main.querySelector('.viewport');
-    if (viewport.contains(event.target) && !viewport.contains(event.relatedTarget)) requestAnimationFrame(followCurrentWork);
+    const viewport = graph.parentElement;
+    if (viewport.contains(event.target) && !viewport.contains(event.relatedTarget)) scheduleFollowCurrentWork();
   });
 
   mount();
@@ -1117,33 +1493,65 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   followCurrentWork();
   drawEdges();
   revealNodes();
-  window.addEventListener('resize', followCurrentWork);
+  window.addEventListener('resize', scheduleFollowCurrentWork);
   reduceMotion.addEventListener('change', () => {
     if (reduceMotion.matches) for (const animation of document.getAnimations()) animation.cancel();
     taskList?.classList.toggle('paused', !motionEnabled());
     graph.querySelectorAll('.flow').forEach(dash => dash.remove());
+    for (const edge of edges.values()) {
+      const meta = edgeParts.get(edge);
+      if (meta) meta.hasFlow = false;
+    }
     scheduleEdges();
   });
+
+  function extractMainSlice(html) {
+    const start = html.indexOf('<main');
+    if (start === -1) return null;
+    const end = html.lastIndexOf('</main>');
+    if (end <= start) return null;
+    return html.slice(start, end + 7);
+  }
+
+  function parseMainElement(mainHtml) {
+    fragTemplate.innerHTML = mainHtml;
+    const next = fragTemplate.content.firstElementChild;
+    if (next?.tagName === 'MAIN' && next.querySelector('.graph .node')) return next;
+    const page = new DOMParser().parseFromString(mainHtml, 'text/html');
+    return page.querySelector('main:has(.graph .node)');
+  }
 
   if (readSnapshot) {
     let failures = 0;
     let timer;
     let version = initialVersion;
     async function refresh() {
-      let delay = continuous ? 120 : graph.querySelector('.in_progress, .verifying') ? 850 : 2500;
+      let delay = continuous ? 120 : activeList.length ? 850 : 2500;
       try {
         if (continuous || !document.hidden) {
           const update = await readSnapshot(version);
           if (signal?.aborted) return;
           const html = typeof update === 'string' ? update : update.main;
           if (html && html !== lastHtml) {
-            const page = new DOMParser().parseFromString(html, 'text/html');
-            const next = page.querySelector('main:has(.graph .node)');
-            if (!next) throw new Error('Workflow snapshot unavailable.');
-            const markup = next.outerHTML;
-            if (markup !== snapshot) {
-              updateGraph(next);
-              snapshot = markup;
+            const nextMain = extractMainSlice(html);
+            if (!nextMain) throw new Error('Workflow snapshot unavailable.');
+            if (nextMain !== lastMain) {
+              if (lastMain !== undefined && tryPatchSingleNode(lastMain, nextMain)) {
+                lastMain = nextMain;
+              } else {
+                const next = parseMainElement(nextMain);
+                if (!next) throw new Error('Workflow snapshot unavailable.');
+                if (lastMain !== undefined) {
+                  updateGraph(next);
+                } else {
+                  const markup = next.outerHTML;
+                  if (markup !== snapshot) {
+                    updateGraph(next);
+                    snapshot = markup;
+                  }
+                }
+                lastMain = nextMain;
+              }
             }
             lastHtml = html;
           }

@@ -17,7 +17,7 @@ def tool_message(number, method, params):
     return {"jsonrpc": "2.0", "id": number, "method": method, "params": params}
 
 
-def read_mcp(plugin, env, thread, viewer_url):
+def read_mcp(plugin, env, thread, viewer_url, snapshot):
     manifest = json.loads((plugin / "mcp.json").read_text())
     launcher = manifest["mcpServers"]["workflow_dag"]
     args = {"threadId": thread, "viewerUrl": viewer_url}
@@ -38,17 +38,37 @@ def read_mcp(plugin, env, thread, viewer_url):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as process:
         results = {}
+        def send(request):
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            if "id" not in request:
+                return
+            assert select([process.stdout], [], [], 10)[0], "MCP response timed out"
+            response = json.loads(process.stdout.readline())
+            assert "error" not in response, response.get("error")
+            assert response["id"] == request["id"]
+            results[response["id"]] = response["result"]
+
         try:
             for request in requests:
-                process.stdin.write(json.dumps(request) + "\n")
-                process.stdin.flush()
-                if "id" not in request:
-                    continue
-                assert select([process.stdout], [], [], 10)[0], "MCP response timed out"
-                response = json.loads(process.stdout.readline())
-                assert "error" not in response, response.get("error")
-                assert response["id"] == request["id"]
-                results[response["id"]] = response["result"]
+                send(request)
+            read_args = {
+                **results[5]["_meta"]["run"],
+                "observed": {"running": [], "done": 0, "scroll": 0},
+            }
+            send(tool_message(6, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+            before = results[6]["structuredContent"]
+            metadata = snapshot.stat()
+            original = snapshot.read_bytes()
+            changed = original.replace(b"Installed stage", b"Refreshed stage")
+            assert changed != original and len(changed) == len(original)
+            replacement = snapshot.with_suffix(".next")
+            replacement.write_bytes(changed)
+            os.utime(replacement, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+            replacement.replace(snapshot)
+            send(tool_message(7, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+            after = results[7]["structuredContent"]
+            assert before["version"] != after["version"] and "Refreshed stage" in after["main"]
         finally:
             process.terminate()
             process.wait(timeout=5)
@@ -99,7 +119,7 @@ def smoke_test(source, profile, mode):
         with urlopen(viewer["mobileUrl"], timeout=3) as response:
             assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
             assert "Installed stage" in response.read().decode()
-        results = read_mcp(plugin, env, thread, viewer["url"])
+        results = read_mcp(plugin, env, thread, viewer["url"], Path(viewer["path"]))
         assert results[1]["serverInfo"]["version"] == version
         resource = results[2]["contents"][0]["text"]
         assert 'id="workflow-loading"' in resource and "startWorkflowPanel" in resource

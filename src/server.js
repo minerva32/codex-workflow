@@ -1,4 +1,4 @@
-import { access, appendFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,6 +31,7 @@ const observedPanel = z.object({
   scroll: z.number().int().nonnegative(),
 });
 const lastObservation = new Map();
+let lastSnapshot;
 
 async function rememberDesktopOpen(path) {
   try {
@@ -86,10 +87,23 @@ async function readViewer({ threadId, viewerUrl, panelKey }) {
 }
 
 async function readMain(path) {
-  const html = await readFile(join(path, "workflow.html"), "utf8");
+  const file = join(path, "workflow.html");
+  const revision = await stat(file, { bigint: true }).then(fileRevision);
+  if (lastSnapshot?.file === file && lastSnapshot.revision === revision) {
+    return lastSnapshot.value;
+  }
+  const html = await readFile(file, "utf8");
   const main = html.match(/<main>[^]*?<\/main>/)?.[0];
   if (!main || Buffer.byteLength(main) > 1024 * 1024) throw new Error("Invalid workflow snapshot.");
-  return main;
+  const value = { main, version: createHash("sha256").update(main).digest("hex") };
+  const current = await stat(file, { bigint: true }).then(fileRevision, () => undefined);
+  // The watcher can replace the path while readFile is in progress.
+  if (current === revision) lastSnapshot = { file, revision, value };
+  return value;
+}
+
+function fileRevision({ dev, ino, size, mtimeNs, ctimeNs }) {
+  return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
 }
 
 async function readSnapshot(run) {
@@ -112,10 +126,6 @@ async function isReleased(path, run) {
   }
 }
 
-function snapshotVersion(main) {
-  return createHash("sha256").update(main).digest("hex");
-}
-
 async function waitForSnapshot(run, after) {
   const path = join(home, "workflow-panels", run.threadId);
   const controller = new AbortController();
@@ -126,8 +136,8 @@ async function waitForSnapshot(run, after) {
   });
   watcher.on("error", changed);
   try {
-    const main = await readSnapshot(run);
-    if (snapshotVersion(main) !== after) return main;
+    const snapshot = await readSnapshot(run);
+    if (snapshot.version !== after) return snapshot;
     await Promise.race([update, sleep(6500, undefined, { signal: controller.signal })]);
     return await readSnapshot(run);
   } finally {
@@ -158,11 +168,11 @@ registerAppTool(server, "open_workflow", {
   },
 }, async ({ reopen = false, ...run }) => {
   const { path, viewer } = await readViewer(run);
-  const main = await readMain(path);
+  const snapshot = await readMain(path);
   await claimDesktopTab(path, reopen);
   const panel = { ...run, panelKey: viewer.panelKey, panelId: randomUUID() };
   return { content: [{ type: "text", text: "WorkFlow를 표시할 준비가 됐습니다." }], _meta: {
-    run: panel, main, version: snapshotVersion(main), build: manifest.version, backend: "Node.js MCP",
+    run: panel, ...snapshot, build: manifest.version, backend: "Node.js MCP",
   } };
 });
 
@@ -172,7 +182,7 @@ registerAppTool(server, "read_workflow_snapshot", {
   annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
   _meta: { ui: { visibility: ["app"] } },
 }, async ({ observed, after, ...run }) => {
-  const main = await readSnapshot(run);
+  const initial = await readSnapshot(run);
   const path = join(home, "workflow-panels", run.threadId);
   const released = await isReleased(path, run);
   if (!released && run.panelKey && run.panelId && observed.mode === "fullscreen") {
@@ -191,9 +201,8 @@ registerAppTool(server, "read_workflow_snapshot", {
     await appendFile(join(path, "app-events.jsonl"),
       `${JSON.stringify({ at: new Date().toISOString(), ...observed })}\n`, { mode: 0o600 });
   }
-  const next = after && snapshotVersion(main) === after ? await waitForSnapshot(run, after) : main;
-  const version = snapshotVersion(next);
-  return { content: [], structuredContent: { version, main: version === after ? "" : next } };
+  const { main, version } = after && initial.version === after ? await waitForSnapshot(run, after) : initial;
+  return { content: [], structuredContent: { version, main: version === after ? "" : main } };
 });
 
 registerAppTool(server, "release_workflow_panel", {

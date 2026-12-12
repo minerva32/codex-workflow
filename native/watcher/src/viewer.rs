@@ -163,7 +163,8 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
                     .iter()
                     .flatten()
                     .cloned()
-                    .fold(Response::from_data(data), Response::with_header),
+                    .fold(Response::from_data(data), Response::with_header)
+                    .with_chunked_threshold(512 * 1024),
                 Err(_) => Response::from_data(Vec::new()).with_status_code(500),
             }
         } else {

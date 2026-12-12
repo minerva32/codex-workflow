@@ -1,3 +1,5 @@
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::{resource, schema, tools::Tool};
@@ -14,8 +16,20 @@ pub(crate) enum Message {
 
 pub(crate) enum Command {
     Immediate(Value),
+    Static(&'static RawValue),
     Resource,
     Tool(Result<crate::tools::Call, String>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Response {
+    Json(Value),
+    Static {
+        jsonrpc: &'static str,
+        id: Value,
+        result: &'static RawValue,
+    },
 }
 
 impl Message {
@@ -48,7 +62,7 @@ impl Command {
         match method {
             "initialize" => initialize(args).map(Self::Immediate),
             "ping" => Ok(Self::Immediate(json!({}))),
-            "tools/list" => Ok(Self::Immediate(Tool::list())),
+            "tools/list" => Ok(Self::Static(Tool::list())),
             "resources/list" => Ok(Self::Immediate(resource::list())),
             "resources/templates/list" => Ok(Self::Immediate(json!({"resourceTemplates": []}))),
             "resources/read" => match args.get("uri").and_then(Value::as_str) {
@@ -127,9 +141,9 @@ pub(crate) fn error(code: i32, message: impl ToString) -> Value {
     json!({"code": code, "message": message.to_string()})
 }
 
-pub(crate) fn response(id: Value, reply: Result<Value, Value>) -> Value {
-    match reply {
+pub(crate) fn response(id: Value, reply: Result<Value, Value>) -> Response {
+    Response::Json(match reply {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
-    }
+    })
 }

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+const TRANSCRIPT_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -106,7 +108,7 @@ pub(crate) struct Transcript {
 impl Transcript {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         Ok(Self {
-            reader: BufReader::with_capacity(64 * 1024, File::open(path)?),
+            reader: BufReader::with_capacity(TRANSCRIPT_BUFFER_SIZE, File::open(path)?),
             record: Vec::new(),
         })
     }
@@ -120,6 +122,7 @@ impl Transcript {
     }
 
     pub(crate) fn arm(&mut self) -> Result<String> {
+        self.seek_to_recent_turn()?;
         let mut turn = None;
         while let Some(record) = self.next_record()? {
             let Some(event) =
@@ -140,6 +143,40 @@ impl Transcript {
         }
         turn.filter(|turn| !turn.is_empty())
             .context("No active Codex turn was found in this chat's transcript.")
+    }
+
+    fn seek_to_recent_turn(&mut self) -> Result<()> {
+        let start = self
+            .reader
+            .get_ref()
+            .metadata()?
+            .len()
+            .saturating_sub(TRANSCRIPT_BUFFER_SIZE as u64);
+        if start == 0 {
+            return Ok(());
+        }
+
+        self.reader.seek(SeekFrom::Start(start))?;
+        let tail = self.reader.fill_buf()?;
+        let mut records = tail.split_inclusive(|&byte| byte == b'\n');
+        let first_len = records.next().map_or(0, <[u8]>::len);
+        // A valid start overwrites all earlier turn state. Discard the possibly split first line.
+        if records
+            .filter(|record| record.ends_with(b"\n"))
+            .any(|record| {
+                serde_json::from_slice::<Event<'_>>(record).is_ok_and(|event| {
+                    event.kind == Some(EventKind::EventMsg)
+                        && event
+                            .payload
+                            .is_some_and(|payload| payload.kind == Some(PayloadKind::TaskStarted))
+                })
+            })
+        {
+            self.reader.consume(first_len);
+        } else {
+            self.reader.seek(SeekFrom::Start(0))?;
+        }
+        Ok(())
     }
 }
 
@@ -210,4 +247,59 @@ fn matches_file(path: &Path, suffix: &str) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.ends_with(suffix) && path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    const OLD_START: &[u8] =
+        b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"old\"}}\n";
+    const NEW_START: &[u8] = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"\\u0074ask_started\",\"turn_id\":\"new\"}}\n";
+    const NEW_END: &[u8] =
+        b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"new\"}}\n";
+
+    #[test]
+    fn arms_recent_turn_and_carries_the_partial_record_into_live_following() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout.jsonl");
+        let mut data = OLD_START.to_vec();
+        data.extend(b"{}\n".repeat(TRANSCRIPT_BUFFER_SIZE));
+        data.extend_from_slice(NEW_START);
+        data.extend_from_slice(&NEW_END[..NEW_END.len() - 1]);
+        fs::write(&path, &data)?;
+
+        let mut probe = Transcript::open(&path)?;
+        probe.seek_to_recent_turn()?;
+        assert!(probe.reader.stream_position()? > 0);
+
+        let mut transcript = Transcript::open(&path)?;
+        assert_eq!(transcript.arm()?, "new");
+        assert!(transcript.next_record()?.is_none());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"\n")?;
+        assert_eq!(transcript.next_record()?, Some(NEW_END));
+        assert!(Transcript::open(&path)?.arm().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_when_a_start_is_split_or_invalid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout.jsonl");
+        let malformed_start = b"{\"timestamp\":0,\"timestamp\":1,\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"invalid\"}}\n";
+        let suffix_len = TRANSCRIPT_BUFFER_SIZE - NEW_START.len() / 2;
+        let mut padding = vec![b' '; suffix_len - malformed_start.len()];
+        padding.push(b'\n');
+        fs::write(&path, [NEW_START, &padding, malformed_start].concat())?;
+
+        let mut probe = Transcript::open(&path)?;
+        probe.seek_to_recent_turn()?;
+        assert_eq!(probe.reader.stream_position()?, 0);
+        assert_eq!(Transcript::open(&path)?.arm()?, "new");
+        Ok(())
+    }
 }

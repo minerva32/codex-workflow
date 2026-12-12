@@ -1,4 +1,4 @@
-import { App } from "@modelcontextprotocol/ext-apps";
+import { App } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import manifest from "../workflow-dag/.codex-plugin/plugin.json" with { type: "json" };
 
 const app = new App({ name: "WorkFlow", version: manifest.version }, {}, { autoResize: false });

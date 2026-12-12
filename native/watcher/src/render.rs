@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::env;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::ErrorKind;
 
@@ -54,28 +54,73 @@ fn escape(text: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
-fn assemble(template: &str, main: &str, authored: u128) -> Result<String> {
-    let mut parts = template.split("<!-- workflow -->");
-    let first = parts.next().unwrap_or_default();
-    let mut output = String::with_capacity(template.len() + main.len() + 64);
-    let mut injected = false;
-    let mut push = |chunk: &str| -> Result<()> {
-        if !injected && let Some((head, tail)) = chunk.split_once("<main>") {
-            output.push_str(head);
-            write!(output, "<main>\n  <!-- WorkFlow plan: {authored} -->")?;
-            output.push_str(tail);
-            injected = true;
+struct AuthoredOutput {
+    html: String,
+    authored: Option<u128>,
+}
+
+impl fmt::Write for AuthoredOutput {
+    fn write_str(&mut self, chunk: &str) -> fmt::Result {
+        if let Some(authored) = self.authored
+            && let Some((head, tail)) = chunk.split_once("<main>")
+        {
+            self.html.push_str(head);
+            write!(self.html, "<main>\n  <!-- WorkFlow plan: {authored} -->")?;
+            self.html.push_str(tail);
+            self.authored = None;
         } else {
-            output.push_str(chunk);
+            self.html.push_str(chunk);
         }
         Ok(())
-    };
-    push(first)?;
-    for part in parts {
-        push(main)?;
-        push(part)?;
     }
-    Ok(output)
+}
+
+fn assemble(
+    template: &str,
+    main: fmt::Arguments<'_>,
+    main_bytes: usize,
+    authored: u128,
+) -> Result<String> {
+    let mut parts = template.split("<!-- workflow -->");
+    let mut output = AuthoredOutput {
+        html: String::with_capacity(template.len() + main_bytes + 64),
+        authored: Some(authored),
+    };
+    output.write_str(parts.next().unwrap_or_default())?;
+    if let Some(second) = parts.next() {
+        if let Some(third) = parts.next() {
+            // Custom templates can repeat the graph. Format it once in that case.
+            let mut buffer = String::with_capacity(main_bytes);
+            buffer.write_fmt(main)?;
+            for part in [second, third].into_iter().chain(parts) {
+                output.write_str(&buffer)?;
+                output.write_str(part)?;
+            }
+        } else {
+            // The embedded template emits its opening <main> in one literal.
+            output.write_fmt(main)?;
+            output.write_str(second)?;
+        }
+    }
+    Ok(output.html)
+}
+
+struct Rows<'a>(&'a [String]);
+
+impl fmt::Display for Rows<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, nodes) in self.0.iter().enumerate() {
+            let wave = index + 1;
+            write!(
+                f,
+                r#"<section class="lane" aria-labelledby="wave-{wave}">
+  <h2 id="wave-{wave}">Wave {wave}</h2>
+  <ul>{nodes}</ul>
+</section>"#
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<String> {
@@ -94,6 +139,7 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
     }
     let mut lanes = Vec::new();
     let mut waves = Vec::with_capacity(step_count);
+    let mut names: Vec<Cow<'_, str>> = Vec::with_capacity(step_count);
     // Stamp each prerequisite with the 1-based step number to deduplicate without per-step HashSets.
     let mut seen = vec![0usize; step_count];
     let mut after = String::new();
@@ -127,7 +173,7 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
                 upstream.push_str(", ");
             }
             write!(after, "{dep}")?;
-            upstream.push_str(&escape(&plan.steps[dep - 1].name));
+            upstream.push_str(&names[dep - 1]);
         }
         relation.clear();
         described_by.clear();
@@ -173,6 +219,7 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
             }
             _ => Cow::Borrowed("[]"),
         };
+        let name = escape(&step.name);
         write!(
             lanes[wave],
             include_str!("markup/node.html"),
@@ -185,38 +232,36 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
             result_text = escape(step.result.as_deref().unwrap_or_default()),
             history = history,
             described_by = described_by,
-            name = escape(&step.name),
+            name = name,
             state = state,
             status = status.class(),
             assignee_label = escape(label),
             assignee_task = escape(task),
             relation = relation,
         )?;
+        names.push(name);
     }
 
+    drop(names);
     let lane_count = lanes.len();
-    let mut rows = String::with_capacity(lanes.iter().map(|nodes| nodes.len() + 96).sum());
-    for (index, nodes) in lanes.iter().enumerate() {
-        let wave = index + 1;
-        write!(
-            rows,
-            r#"<section class="lane" aria-labelledby="wave-{wave}">
-  <h2 id="wave-{wave}">Wave {wave}</h2>
-  <ul>{nodes}</ul>
-</section>"#
-        )?;
-    }
-
-    let main = format!(
-        include_str!("markup/main.html"),
-        title = escape(&plan.title),
-        step_count = step_count,
-        lane_count = lane_count,
-        completed = completed,
-        progress = progress,
-        rows = rows,
-    );
-    assemble(template, &main, authored)
+    let lane_bytes: usize = lanes.iter().map(|nodes| nodes.len() + 112).sum();
+    let title = escape(&plan.title);
+    let main_bytes =
+        lane_bytes + include_str!("markup/main.html").len() + title.len() + progress.len();
+    assemble(
+        template,
+        format_args!(
+            include_str!("markup/main.html"),
+            title = title,
+            step_count = step_count,
+            lane_count = lane_count,
+            completed = completed,
+            progress = progress,
+            rows = Rows(&lanes),
+        ),
+        main_bytes,
+        authored,
+    )
 }
 
 #[cfg(test)]
@@ -306,6 +351,17 @@ mod tests {
         )?;
         assert_eq!(custom_two.matches(&comment).count(), 1);
         assert_eq!(custom_two.matches("<main>").count(), 2);
+
+        let standalone = render(&plan, "<!-- workflow -->", authored)?;
+        let unauthored = standalone.replacen(&comment, "<main>", 1);
+        assert_eq!(
+            render(
+                &plan,
+                "Before<!-- workflow -->Between<main><!-- workflow --><!-- workflow -->After",
+                authored,
+            )?,
+            format!("Before{standalone}Between<main>{unauthored}{unauthored}After")
+        );
 
         let no_marker_with_main = render(&plan, "<html><main>Static</main></html>", authored)?;
         assert_eq!(

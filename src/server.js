@@ -110,9 +110,12 @@ async function readMain(path) {
   if (lastSnapshot?.file === file && lastSnapshot.revision === revision) {
     return lastSnapshot.value;
   }
-  const html = await readFile(file, "utf8");
-  const main = html.match(/<main>[^]*?<\/main>/)?.[0];
-  if (!main || Buffer.byteLength(main) > 1024 * 1024) throw new Error("Invalid workflow snapshot.");
+  const html = await readFile(file);
+  const start = html.indexOf("<main>");
+  const end = start < 0 ? -1 : html.indexOf("</main>", start + "<main>".length);
+  if (end < 0) throw new Error("Invalid workflow snapshot.");
+  const main = html.toString("utf8", start, end + "</main>".length);
+  if (Buffer.byteLength(main) > 1024 * 1024) throw new Error("Invalid workflow snapshot.");
   const value = { main, version: createHash("sha256").update(main).digest("hex") };
   const current = await stat(file, { bigint: true }).then(fileRevision, () => undefined);
   // The watcher can replace the path while readFile is in progress.

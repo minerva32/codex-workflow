@@ -16,11 +16,12 @@ function mountPanelId(initialId) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function observedSteps(selector, field, include = () => true) {
+function observedSteps(selector, field, include) {
   const steps = new Set();
   for (const element of document.querySelectorAll(selector)) {
-    if (!include(element)) continue;
-    steps.add(Number(element.dataset[field]));
+    const step = Number(element.dataset[field]);
+    if (steps.has(step) || (include && !include(element))) continue;
+    steps.add(step);
     if (steps.size === maxObservedStages) break;
   }
   return [...steps];

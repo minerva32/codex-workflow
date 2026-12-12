@@ -347,25 +347,31 @@ fn reconciles_an_authored_board_after_abort_and_preserves_completed_results() {
     let board = format!(
         r#"<main>
   <!-- WorkFlow plan: {revision} -->
-  <header class="top"><p>WorkFlow</p><span>1개 실행 중 · 1 / 3 완료</span></header>
+  <header class="top"><p>WorkFlow</p><span>2개 실행 중 · 1 / 4 완료</span></header>
   <button class="node completed" data-result="preserved result"><span class="state">완료</span></button>
   <button class="node verifying" data-result=""><span class="state">검증 중</span></button>
-  <button class="node pending" data-result=""><span class="state">대기</span></button></main>"#
+  <button class="node pending" data-result=""><span class="state">대기</span></button>
+  <button class="node in_progress" data-result="partial"><span class="state">진행 중</span>
+    <span class="node-name">WorkFlow &lt;상태&gt; &amp; 검증</span>
+  </button></main>"#
     );
     let path = client.directory.join("workflow.html");
     atomic_write(&path, &board);
     let latest = client.tool("read_workflow_snapshot", observe(run, None));
     let main = latest["structuredContent"]["main"].as_str().unwrap();
-    assert!(main.contains("class=\"node cancelled\""));
+    assert_eq!(main.matches("class=\"node cancelled\"").count(), 2);
     assert!(main.contains("class=\"node pending\"") && main.contains("preserved result"));
-    assert!(!main.contains("1개 실행 중"));
+    assert!(main.contains("중단 · 1 / 4 완료"));
+    assert!(main.contains("WorkFlow &lt;상태&gt; &amp; 검증"));
+    assert!(!main.contains("data-result=\"partial\""));
     assert_eq!(fs::read_to_string(&path).unwrap(), board);
     let started = event("task_started", "completed");
     let ended = event("task_complete", "completed");
     atomic_write(&log, &format!("{started}\n{ended}\n"));
     let latest = client.tool("read_workflow_snapshot", observe(run, None));
     let main = latest["structuredContent"]["main"].as_str().unwrap();
-    assert!(main.contains("class=\"node blocked\"") && main.contains("확인 필요"));
+    assert_eq!(main.matches("class=\"node blocked\"").count(), 2);
+    assert!(main.contains("확인 필요 · 1 / 4 완료"));
     assert!(main.contains("preserved result"));
 }
 

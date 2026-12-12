@@ -82,7 +82,7 @@ impl<'a> Store<'a> {
         };
         revised.check_live_revision(plan)?;
         std::mem::swap(plan, &mut revised);
-        plan.keep_tracked_state(&revised);
+        plan.keep_tracked_state(&mut revised);
         plan.restore_history(revised, false);
         plan.settle_joins();
         self.authored = fs::metadata(&self.revision)?.modified()?;

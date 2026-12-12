@@ -91,6 +91,14 @@ def read_mcp(plugin, env, thread, viewer_url, snapshot):
                 )
                 send(tool_message(13, "tools/call", {"name": "open_workflow", "arguments": args}))
                 assert results[13]["isError"] and opened.is_file()
+                replacement.write_bytes(b"\xff<main>Invalid \xe2 value</main>\xff<main>later</main>")
+                replacement.replace(snapshot)
+                send(tool_message(14, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+                assert results[14]["structuredContent"]["main"] == "<main>Invalid \ufffd value</main>"
+                replacement.write_bytes(b"<main>" + b"\x80" * (1024 * 1024 // 3 + 1) + b"</main>")
+                replacement.replace(snapshot)
+                send(tool_message(15, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+                assert results[15]["isError"]
         finally:
             process.terminate()
             process.wait(timeout=5)

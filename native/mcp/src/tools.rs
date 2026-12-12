@@ -2,6 +2,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Deserialize;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 
 use crate::schema::{self, Field, POSITIVE, Pattern, Rule};
@@ -132,8 +133,16 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
-    pub(crate) fn list() -> Value {
-        json!({"tools": Self::ALL.map(Self::description)})
+    pub(crate) fn list() -> &'static RawValue {
+        static LIST: LazyLock<Box<RawValue>> = LazyLock::new(|| {
+            #[expect(
+                clippy::expect_used,
+                reason = "the tool list is built from serializable JSON values"
+            )]
+            to_raw_value(&json!({"tools": Tool::ALL.map(Tool::description)}))
+                .expect("serializable tool list")
+        });
+        &LIST
     }
 
     pub(crate) fn call(self, args: Option<&Value>) -> Result<Call, String> {

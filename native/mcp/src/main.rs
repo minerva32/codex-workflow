@@ -78,7 +78,7 @@ fn main() -> io::Result<()> {
 }
 
 impl Server {
-    fn handle(&mut self, message: Message) -> Option<Value> {
+    fn handle(&mut self, message: Message) -> Option<rpc::Response> {
         let (id, command) = match message {
             Message::Request { id, command } => (id, command),
             Message::Cancel(id) => {
@@ -89,6 +89,13 @@ impl Server {
         let reply = match command {
             Err(error) => Err(error),
             Ok(Command::Immediate(value)) => Ok(value),
+            Ok(Command::Static(result)) => {
+                return Some(rpc::Response::Static {
+                    jsonrpc: "2.0",
+                    id,
+                    result,
+                });
+            }
             Ok(Command::Resource) => {
                 resource::read(&self.home, &self.bridge).map_err(|error| rpc::error(-32603, error))
             }
@@ -136,7 +143,7 @@ fn read_lines(sender: &Sender<Event>, input: impl BufRead) -> io::Result<()> {
     Ok(())
 }
 
-fn send(output: &mut impl Write, value: &Value) -> io::Result<()> {
+fn send(output: &mut impl Write, value: &rpc::Response) -> io::Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     output.write_all(b"\n")?;
     output.flush()

@@ -23,12 +23,12 @@ pub(crate) enum Command {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(crate) enum Response {
+pub(crate) enum Response<'a> {
     Json(Value),
-    Static {
+    Raw {
         jsonrpc: &'static str,
         id: Value,
-        result: &'static RawValue,
+        result: &'a RawValue,
     },
 }
 
@@ -141,7 +141,7 @@ pub(crate) fn error(code: i32, message: impl ToString) -> Value {
     json!({"code": code, "message": message.to_string()})
 }
 
-pub(crate) fn response(id: Value, reply: Result<Value, Value>) -> Response {
+pub(crate) fn response(id: Value, reply: Result<Value, Value>) -> Response<'static> {
     Response::Json(match reply {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),

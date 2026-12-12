@@ -16,15 +16,31 @@ function mountPanelId(initialId) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function observedSteps(selector, field, include) {
+function observedSteps(elements, field, include) {
   const steps = new Set();
-  for (const element of document.querySelectorAll(selector)) {
+  for (const element of elements) {
     const step = Number(element.dataset[field]);
     if (steps.has(step) || (include && !include(element))) continue;
     steps.add(step);
     if (steps.size === maxObservedStages) break;
   }
   return [...steps];
+}
+
+function observedMovingSteps() {
+  const runningEdges = document.querySelectorAll(".edge.running");
+  if (!runningEdges.length) return [];
+  const movingEdges = new Set();
+  // Synchronize browser animations once, even when many edges are running.
+  for (const animation of document.getAnimations()) {
+    if (animation.playState !== "running") continue;
+    let edge = animation.effect?.target?.closest?.(".edge.running");
+    while (edge) {
+      movingEdges.add(edge);
+      edge = edge.parentElement?.closest(".edge.running");
+    }
+  }
+  return observedSteps(runningEdges, "to", (edge) => movingEdges.has(edge));
 }
 
 function applyTheme(context) {
@@ -69,10 +85,9 @@ app.ontoolresult = async (result) => {
       selectedState: selection?.classList[1],
       attempt: Number(selection?.dataset.attempt) || undefined,
       inspector: document.querySelector(".stage-update").dataset.kind || undefined,
-      running: observedSteps(".node:is(.in_progress, .verifying)", "step"),
-      moving: observedSteps(".edge.running", "to", (edge) => edge.getAnimations({ subtree: true })
-        .some((animation) => animation.playState === "running")),
-      settled: observedSteps(".edge.completed", "to"),
+      running: observedSteps(document.querySelectorAll(".node:is(.in_progress, .verifying)"), "step"),
+      moving: observedMovingSteps(),
+      settled: observedSteps(document.querySelectorAll(".edge.completed"), "to"),
       done: document.querySelector("progress").value,
       scroll: Math.max(0, Math.round(document.querySelector(".viewport").scrollLeft)),
     };

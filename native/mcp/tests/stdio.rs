@@ -410,8 +410,15 @@ fn keeps_the_live_graph_until_a_revised_plan_answers_steering() {
         steered + chrono::Duration::seconds(1),
         "추가 단계가 반영된 그래프",
     );
+    let revised = revised.replacen(
+        "\n<header",
+        "\n  <!-- WorkFlow request: add-on -->\n<header",
+        1,
+    );
     fs::write(&board, &revised).unwrap();
-    assert_eq!(read(&mut client), revised);
+    let result = read(&mut client);
+    assert!(result.contains("추가 단계가 반영된 그래프"));
+    assert!(result.contains("추가 요청 반영 완료"));
 }
 
 #[test]
@@ -544,7 +551,7 @@ fn preserves_release_across_restart_and_accepts_a_large_observation() {
 }
 
 #[test]
-fn clears_unauthored_steering_overlay_after_work_while_keeping_stale_authored_plan_steered() {
+fn requires_the_applied_workflow_plan_to_acknowledge_the_received_request() {
     let mut client = Client::start();
     let opened = client.open(URL);
     let run = &opened["_meta"]["run"];
@@ -601,9 +608,8 @@ fn clears_unauthored_steering_overlay_after_work_while_keeping_stale_authored_pl
     .unwrap();
     let after_summary = read(&mut client);
     assert!(after_summary.contains("후속 작업 진행"));
-    assert!(!after_summary.contains("추가 요청 검토 중"));
-    assert!(!after_summary.contains("추가 요청을 확인하고 있습니다."));
-    assert!(after_summary.contains("현재 요청의 작업을 진행하고 있습니다."));
+    assert!(after_summary.contains("추가 요청 검토 중"));
+    assert!(!after_summary.contains("추가 요청 반영 완료"));
 
     writeln!(handle, "{}", evt(steered_again, msg("steering-2"))).unwrap();
     let during_second_steer = read(&mut client);
@@ -620,9 +626,8 @@ fn clears_unauthored_steering_overlay_after_work_while_keeping_stale_authored_pl
     )
     .unwrap();
     let after_command = read(&mut client);
-    assert!(!after_command.contains("추가 요청 검토 중"));
-    assert!(!after_command.contains("추가 요청을 확인하고 있습니다."));
-    assert!(after_command.contains("현재 요청의 작업을 진행하고 있습니다."));
+    assert!(after_command.contains("추가 요청 검토 중"));
+    assert!(!after_command.contains("추가 요청 반영 완료"));
 
     let graph = |time: chrono::DateTime<chrono::Utc>, phase| {
         format!(
@@ -636,9 +641,35 @@ fn clears_unauthored_steering_overlay_after_work_while_keeping_stale_authored_pl
     assert!(stale_authored.contains("이전 계획"));
     assert!(stale_authored.contains("추가 요청 검토 중"));
 
-    let revised = graph(revised_at, "수정 반영 계획");
+    let acknowledge = |at, id| {
+        graph(at, "수정 반영 계획").replacen(
+            "\n<header",
+            &format!("\n  <!-- WorkFlow request: {id} -->\n<header"),
+            1,
+        )
+    };
+    let revised = graph(revised_at, "별개 계획 발행");
     atomic_write(&board, &revised);
-    assert_eq!(read(&mut client), revised);
+    assert!(read(&mut client).contains("추가 요청 검토 중"));
+    atomic_write(&board, &acknowledge(revised_at, "steering"));
+    assert!(read(&mut client).contains("추가 요청 검토 중"));
+    atomic_write(&board, &acknowledge(steered_again, "steering-2"));
+    assert!(read(&mut client).contains("추가 요청 검토 중"));
+
+    atomic_write(&board, &acknowledge(revised_at, "steering-2"));
+    let applied = read(&mut client);
+    assert!(applied.contains("수정 반영 계획"));
+    assert!(applied.contains("추가 요청 반영 완료"));
+    assert!(!applied.contains("추가 요청 검토 중"));
+    writeln!(
+        handle,
+        "{}",
+        evt(revised_at + chrono::Duration::seconds(1), msg("steering-3"))
+    )
+    .unwrap();
+    let newer = read(&mut client);
+    assert!(!newer.contains("추가 요청 반영 완료"));
+    assert!(newer.contains("추가 요청 검토 중"));
 }
 
 #[test]
@@ -783,4 +814,85 @@ fn refreshes_mcp_app_resource_after_same_size_same_mtime_atomic_replacements() {
         );
         assert_eq!(read(&mut client), restored);
     }
+}
+
+#[test]
+fn carries_the_existing_graph_only_across_verified_turn_lineage() {
+    use std::io::Write as _;
+    let mut client = Client::start();
+    let run = client.open(URL)["_meta"]["run"].clone();
+    let directory = client.directory.join("../../sessions/2026/12/01");
+    fs::create_dir_all(&directory).unwrap();
+    let log = directory.join(format!("rollout-{}.jsonl", support::THREAD));
+    let mut file = fs::File::create(log).unwrap();
+    let start = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let mut emit = |seconds, payload| {
+        let at = start + chrono::Duration::seconds(seconds);
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"event_msg","timestamp":at.to_rfc3339(),"payload":payload})
+        )
+        .unwrap();
+    };
+    let turn = |id, parent, root, trigger| {
+        json!({"type":"task_started","turn_id":id,"turn_attribution":{
+            "turn_id":id,"parent_turn_id":parent,"root_turn_id":root,"turn_trigger":trigger
+        }})
+    };
+    let board = |seconds, title| {
+        let at = start + chrono::Duration::seconds(seconds);
+        format!(
+            "<main>\n  <!-- WorkFlow plan: {} -->\n<header class=\"top\"><p>WorkFlow</p><span>1개 실행 중 · 1 / 2 완료</span></header><h1>{title}</h1><button class=\"node completed\" data-result=\"검증한 산출물\"></button><button class=\"node in_progress\" data-attempt=\"2\" data-history=\"앞선 실패\" data-result=\"\"><span class=\"state\">진행 중</span></button></main>",
+            at.timestamp_nanos_opt().unwrap()
+        )
+    };
+    let path = client.directory.join("workflow.html");
+    let read = |client: &mut Client| {
+        client.tool("read_workflow_snapshot", observe(&run, None))["structuredContent"]["main"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    emit(0, turn("original", None, "original", "composer"));
+    let before = board(1, "중단 전 계획");
+    atomic_write(&path, &before);
+    assert_eq!(read(&mut client), before);
+
+    emit(
+        2,
+        json!({"type":"turn_aborted","turn_id":"original","reason":"interrupted"}),
+    );
+    let stopped = read(&mut client);
+    assert!(stopped.contains("node cancelled"));
+    assert!(stopped.contains("검증한 산출물"));
+
+    emit(3, turn("resume", Some("original"), "original", "goal"));
+    assert_eq!(read(&mut client), before);
+    client.restart();
+    assert_eq!(read(&mut client), before);
+    emit(
+        4,
+        json!({"type":"turn_aborted","turn_id":"resume","reason":"interrupted"}),
+    );
+    emit(5, turn("resume-again", Some("resume"), "original", "goal"));
+    assert_eq!(read(&mut client), before);
+    let revised = board(6, "재개 후 계획");
+    atomic_write(&path, &revised);
+    assert_eq!(read(&mut client), revised);
+
+    emit(
+        7,
+        json!({"type":"turn_aborted","turn_id":"resume-again","reason":"interrupted"}),
+    );
+    emit(8, turn("new", None, "new", "composer"));
+    let unrelated = read(&mut client);
+    assert!(unrelated.contains("현재 요청"));
+    assert!(!unrelated.contains("검증한 산출물"));
+    emit(9, json!({"type":"task_complete","turn_id":"new"}));
+    emit(
+        10,
+        turn("unlinked-goal", Some("wrong-parent"), "new", "goal"),
+    );
+    assert!(read(&mut client).contains("현재 요청"));
 }

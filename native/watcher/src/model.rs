@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -139,6 +139,56 @@ impl Step {
 }
 
 impl Plan {
+    pub(crate) fn responds_to(&self) -> Option<&str> {
+        self.extra.get("responds_to")?.as_str().filter(|id| {
+            (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    }
+
+    pub(crate) fn continuation_marker(&self) -> Result<Option<u128>> {
+        self.extra
+            .get("continues_from")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(|stamp| stamp.parse().ok())
+                    .context("continues_from must be the previous authored stamp as a string.")
+            })
+            .transpose()
+    }
+
+    pub(crate) fn take_continuation_marker(&mut self) -> Result<Option<u128>> {
+        let marker = self.continuation_marker()?;
+        self.extra.remove("continues_from");
+        Ok(marker)
+    }
+
+    pub(crate) fn restore_continuation(&mut self, previous: &mut Self) -> Result<()> {
+        ensure!(
+            self.title == previous.title,
+            "Keep the saved plan's title when continuing."
+        );
+        for (step, old) in self.steps.iter_mut().zip(&mut previous.steps) {
+            if step.name != old.name || step.attempt() != old.attempt() {
+                continue;
+            }
+            if old.status == Status::Completed
+                && step.status == Status::Pending
+                && step.agent.is_none()
+            {
+                step.status = Status::Completed;
+            }
+            if step.status == old.status && step.status != Status::Pending {
+                step.progress = step.progress.take().or_else(|| old.progress.take());
+                step.result = step.result.take().or_else(|| old.result.take());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             !self.steps.is_empty(),
@@ -194,6 +244,12 @@ impl Plan {
     pub(crate) fn restore_history(&mut self, previous: Self, initialize_history: bool) {
         if previous.title != self.title {
             return;
+        }
+        if !self.extra.contains_key("responds_to")
+            && let Some(id) = previous.responds_to()
+        {
+            self.extra
+                .insert("responds_to".to_owned(), Value::String(id.to_owned()));
         }
         for (step, mut old) in self.steps.iter_mut().zip(previous.steps) {
             if step.name != old.name || step.attempt() < old.attempt() {

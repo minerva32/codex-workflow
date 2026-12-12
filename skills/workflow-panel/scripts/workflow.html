@@ -277,7 +277,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   activeStages.className = 'active-stages';
   activeStages.setAttribute('aria-label', '진행 중인 작업으로 이동');
   activeStages.hidden = true;
-  let activeChoices = '';
+  let activeChoices = [];
+  let activeOutside = '';
   let main = document.querySelector('main');
   let snapshot = main.outerHTML;
   let lastHtml;
@@ -1106,12 +1107,20 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const visible = outside[0] || outside[1] || outside[2] || outside[3];
       if (visible) {
         const choices = activeList.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeInfo.get(node.dataset.step).nameEl.textContent}`]);
-        const choiceKey = `${outside.join(',')}|${choices.map(c => c[0] + ':' + c[1]).join('|')}`;
-        if (choiceKey !== activeChoices) {
+        const choicesChanged = choices.length !== activeChoices.length
+          || choices.some(([id, label], index) => id !== activeChoices[index][0] || label !== activeChoices[index][1]);
+        const outsideKey = outside.join(',');
+        if (choicesChanged || outsideKey !== activeOutside) {
           const [left, right, above, below] = outside;
           const hint = [left && `← ${left}`, right && `${right} →`, above && `↑ ${above}`, below && `${below} ↓`].filter(Boolean).join(' ');
-          activeStages.replaceChildren(new Option(hint, ''), ...choices.map(([id, label]) => new Option(label, id)));
-          activeChoices = choiceKey;
+          if (choicesChanged) {
+            activeStages.replaceChildren(new Option(hint, ''), ...choices.map(([id, label]) => new Option(label, id)));
+            activeChoices = choices;
+          } else {
+            activeStages.options[0].text = hint;
+            activeStages.selectedIndex = 0;
+          }
+          activeOutside = outsideKey;
         }
       } else {
         if (document.activeElement === activeStages) headerRefs.followToggle?.focus({preventScroll: true});

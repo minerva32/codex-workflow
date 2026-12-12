@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 
-dist="${PLUGIN_ROOT:-$(dirname "$0")}/dist"
+if [ -n "${PLUGIN_ROOT:-}" ]; then
+  dist="$PLUGIN_ROOT/dist"
+else
+  case "$0" in */*) dist="${0%/*}/dist" ;; *) dist="./dist" ;; esac
+fi
 if [ "${WORKFLOW_USE_LEGACY:-}" != 1 ] && [ -x "$dist/workflow-mcp" ]; then
   exec "$dist/workflow-mcp"
 fi

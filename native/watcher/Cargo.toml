@@ -24,6 +24,9 @@ tiny_http = "0.12"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 
+[profile.release]
+strip = "symbols"
+
 [lints.rust]
 unsafe_code = "forbid"
 

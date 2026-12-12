@@ -1,4 +1,8 @@
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
@@ -33,19 +37,55 @@ impl Cache {
 
     pub(crate) fn read(&mut self) -> io::Result<&RawValue> {
         let previous = self.cached.take();
-        // Read both files on every request to preserve access checks and see same-size edits.
-        let template = fs::read(&self.template)?;
-        let bridge = fs::read(&self.bridge)?;
-        let cached =
-            match previous.filter(|entry| entry.template == template && entry.bridge == bridge) {
-                Some(entry) => entry,
-                None => Cached {
+        // Open and compare both files on every request, including same-size edits.
+        let cached = match previous {
+            Some(mut entry) => {
+                let mut buffer = [0; 64 * 1024];
+                let template = read_changed(&self.template, &entry.template, &mut buffer)?;
+                let bridge = read_changed(&self.bridge, &entry.bridge, &mut buffer)?;
+                if template.is_some() || bridge.is_some() {
+                    entry.template = template.unwrap_or(entry.template);
+                    entry.bridge = bridge.unwrap_or(entry.bridge);
+                    entry.result = to_raw_value(&build_result(&entry.template, &entry.bridge))?;
+                }
+                entry
+            }
+            None => {
+                let template = fs::read(&self.template)?;
+                let bridge = fs::read(&self.bridge)?;
+                Cached {
                     result: to_raw_value(&build_result(&template, &bridge))?,
                     template,
                     bridge,
-                },
-            };
+                }
+            }
+        };
         Ok(&self.cached.insert(cached).result)
+    }
+}
+
+fn read_changed(path: &Path, previous: &[u8], buffer: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut file = fs::File::open(path)?;
+    let mut matched = 0;
+    loop {
+        let size = match file.read(buffer) {
+            Ok(size) => size,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if size == 0 {
+            return Ok((matched != previous.len()).then(|| previous[..matched].to_vec()));
+        }
+        let bytes = &buffer[..size];
+        if !previous[matched..].starts_with(bytes) {
+            // The prefix matched this open file, so continue from the same handle.
+            let mut changed = Vec::with_capacity(matched + size);
+            changed.extend_from_slice(&previous[..matched]);
+            changed.extend_from_slice(bytes);
+            file.read_to_end(&mut changed)?;
+            return Ok(Some(changed));
+        }
+        matched += size;
     }
 }
 

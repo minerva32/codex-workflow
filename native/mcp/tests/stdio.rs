@@ -682,4 +682,17 @@ fn refreshes_mcp_app_resource_after_same_size_same_mtime_atomic_replacements() {
     let missing = client.output.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(missing["id"], id);
     assert_eq!(missing["error"]["code"], -32603);
+
+    let prefix = "x".repeat(64 * 1024);
+    for js in [format!("{prefix}a"), prefix.clone(), format!("{prefix}b")] {
+        fs::write(&bridge, &js).unwrap();
+        let restored = read(&mut client);
+        assert!(
+            restored["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("<script>{js}</script>"))
+        );
+        assert_eq!(read(&mut client), restored);
+    }
 }

@@ -28,16 +28,24 @@ pub(crate) fn opened(directory: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    for line in BufReader::new(events).split(b'\n') {
-        let line = line?;
-        if let Ok(event) = serde_json::from_slice::<Value>(&line)
-            && event["mode"].as_str() == Some("fullscreen")
-        {
+    let mut events = BufReader::new(events);
+    let mut line = Vec::new();
+    while events.read_until(b'\n', &mut line)? != 0 {
+        if was_fullscreen(&line) {
             remember(directory)?;
             return Ok(true);
         }
+        line.clear();
     }
     Ok(false)
+}
+
+fn was_fullscreen(line: &[u8]) -> bool {
+    // An event can match only if the mode is literal or the line uses escapes.
+    (line.contains(&b'\\')
+        || str::from_utf8(line).is_ok_and(|line| line.contains("\"fullscreen\"")))
+        && serde_json::from_slice::<Value>(line)
+            .is_ok_and(|event| event["mode"].as_str() == Some("fullscreen"))
 }
 
 pub(crate) fn remember(directory: &Path) -> io::Result<bool> {
@@ -49,5 +57,33 @@ pub(crate) fn remember(directory: &Path) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::was_fullscreen;
+
+    #[test]
+    fn detects_only_valid_fullscreen_observations() {
+        for line in [
+            &br#"{"mode":"fullscreen"}"#[..],
+            br#"{"m\u006fde":"fullscre\u0065n"}"#,
+            br#"{"mode":null,"mode":"fullscreen"}"#,
+            br#"{"$serde_json::private::RawValue":"{\"mode\":\"fullscreen\"}"}"#,
+        ] {
+            assert!(was_fullscreen(line));
+        }
+
+        for line in [
+            &br#"{"mode":"inline"}"#[..],
+            br#"{"mode":"fullscreen","mode":null}"#,
+            br#"[{"mode":"fullscreen"}]"#,
+            br#"{"mode":"fullscreen","count":1e999}"#,
+            br#"{"mode":"fullscreen"} trailing"#,
+            b"{\"mode\":\"fullscreen\",\"inspector\":\"\xff\"}",
+        ] {
+            assert!(!was_fullscreen(line));
+        }
     }
 }

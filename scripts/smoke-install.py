@@ -69,6 +69,21 @@ def read_mcp(plugin, env, thread, viewer_url, snapshot):
             send(tool_message(7, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
             after = results[7]["structuredContent"]
             assert before["version"] != after["version"] and "Refreshed stage" in after["main"]
+            if results[5]["_meta"]["backend"] == "Node.js MCP":
+                read_args["observed"]["mode"] = "fullscreen"
+                marker = snapshot.parent / "panel-presence" / read_args["panelId"]
+                send(tool_message(8, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+                os.utime(marker, ns=(1_000_000_000, 1_000_000_000))
+                send(tool_message(9, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+                assert marker.stat().st_mtime_ns == 1_000_000_000
+                marker.unlink()
+                send(tool_message(10, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+                assert marker.read_bytes() == b""
+                send(tool_message(11, "tools/call", {
+                    "name": "release_workflow_panel", "arguments": results[5]["_meta"]["run"],
+                }))
+                send(tool_message(12, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
+                assert not marker.exists()
         finally:
             process.terminate()
             process.wait(timeout=5)

@@ -126,6 +126,16 @@ async function isReleased(path, run) {
   }
 }
 
+async function hasEmptyPresence(file) {
+  try {
+    const metadata = await stat(file);
+    return metadata.isFile() && metadata.size === 0;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
 async function waitForSnapshot(run, after) {
   const path = join(home, "workflow-panels", run.threadId);
   const controller = new AbortController();
@@ -187,9 +197,13 @@ registerAppTool(server, "read_workflow_snapshot", {
   const released = await isReleased(path, run);
   if (!released && run.panelKey && run.panelId && observed.mode === "fullscreen") {
     const presence = join(path, "panel-presence");
-    await mkdir(presence, { recursive: true, mode: 0o700 });
-    await writeFile(join(presence, run.panelId), "", { mode: 0o600 });
-    if (await isReleased(path, run)) await rm(join(presence, run.panelId), { force: true });
+    const marker = join(presence, run.panelId);
+    // An existing empty marker only records that the panel opened.
+    if (!await hasEmptyPresence(marker)) {
+      await mkdir(presence, { recursive: true, mode: 0o700 });
+      await writeFile(marker, "", { mode: 0o600 });
+      if (await isReleased(path, run)) await rm(marker, { force: true });
+    }
   }
   for (const key of ["running", "moving", "settled"]) {
     if (observed[key]) observed[key] = observed[key].slice(0, 500);

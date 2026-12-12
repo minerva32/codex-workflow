@@ -113,6 +113,7 @@ def render(plan, template):
         progress = f"{running}개 실행 중 · {progress}"
     lanes = []
     wave_by_step = []
+    name_by_step = []
     for number, step in enumerate(steps, start=1):
         status = step["status"]
         attempt = step.get("attempt", 1)
@@ -136,7 +137,8 @@ def render(plan, template):
             lanes.append([])
         dependencies = dict.fromkeys(dependencies)
         after = " ".join(map(str, dependencies))
-        upstream = ", ".join(escape(steps[index - 1]["name"]) for index in dependencies)
+        upstream = ", ".join(name_by_step[index - 1] for index in dependencies)
+        name_by_step.append(name)
         relation = f'<span id="after-{number}" class="sr-only">선행 작업: {upstream}</span>' if upstream else ""
         described_by = f' aria-describedby="after-{number}"' if upstream else ""
         lanes[wave].append(f'''<li>

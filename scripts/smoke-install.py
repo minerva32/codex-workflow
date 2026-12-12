@@ -84,6 +84,13 @@ def read_mcp(plugin, env, thread, viewer_url, snapshot):
                 }))
                 send(tool_message(12, "tools/call", {"name": "read_workflow_snapshot", "arguments": read_args}))
                 assert not marker.exists()
+                opened = snapshot.parent / "desktop-opened"
+                opened.unlink()
+                (snapshot.parent / "app-events.jsonl").write_bytes(
+                    b"!" * (64 * 1024 - 4) + b'\n{"m\\u006fde":"fullscreen"}'
+                )
+                send(tool_message(13, "tools/call", {"name": "open_workflow", "arguments": args}))
+                assert results[13]["isError"] and opened.is_file()
         finally:
             process.terminate()
             process.wait(timeout=5)

@@ -319,7 +319,11 @@ def desktop_was_opened(directory):
 
 def decode_transcript_event(line: bytes) -> dict | None:
     try:
-        event = json.loads(line)
+        # Compact objects with this prefix cannot start with a BOM or UTF-16/32.
+        if line.startswith(b'{"'):
+            event = json.loads(line.decode("utf-8", "surrogatepass"))
+        else:
+            event = json.loads(line)
     except (ValueError, RecursionError):
         print("Skipping invalid Codex transcript record.", file=sys.stderr)
         return None

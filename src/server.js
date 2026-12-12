@@ -1,5 +1,5 @@
 import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { watch } from "node:fs";
+import { createReadStream, watch } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { homedir } from "node:os";
@@ -43,6 +43,34 @@ async function rememberDesktopOpen(path) {
   }
 }
 
+async function hasFullscreenEvent(file) {
+  const fullscreen = (line) => {
+    try { return JSON.parse(line)?.mode === "fullscreen"; }
+    catch (error) {
+      if (error instanceof SyntaxError) return false;
+      throw error;
+    }
+  };
+  let pending = [];
+  try {
+    for await (const chunk of createReadStream(file, { encoding: "utf8" })) {
+      const lines = chunk.split("\n");
+      const tail = lines.pop();
+      if (lines.length === 0) {
+        pending.push(tail);
+        continue;
+      }
+      if (pending.length) lines[0] = pending.join("") + lines[0];
+      if (lines.some(fullscreen)) return true;
+      pending = [tail];
+    }
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  return fullscreen(pending.join(""));
+}
+
 async function desktopWasOpened(path) {
   try {
     await access(join(path, "desktop-opened"));
@@ -56,17 +84,7 @@ async function desktopWasOpened(path) {
     if (error.code !== "ENOENT") throw error;
   };
   const presence = await readdir(join(path, "panel-presence")).catch(ifPresent);
-  if (!presence?.length) {
-    const events = await readFile(join(path, "app-events.jsonl"), "utf8").catch(ifPresent);
-    const hadFullscreen = events?.split("\n").some((line) => {
-      try { return JSON.parse(line)?.mode === "fullscreen"; }
-      catch (error) {
-        if (error instanceof SyntaxError) return false;
-        throw error;
-      }
-    });
-    if (!hadFullscreen) return false;
-  }
+  if (!presence?.length && !await hasFullscreenEvent(join(path, "app-events.jsonl"))) return false;
   await rememberDesktopOpen(path);
   return true;
 }
@@ -120,6 +138,16 @@ async function isReleased(path, run) {
   try {
     await access(releaseMarker(path, run));
     return true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+async function hasEmptyPresence(file) {
+  try {
+    const metadata = await stat(file);
+    return metadata.isFile() && metadata.size === 0;
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     return false;
@@ -187,9 +215,13 @@ registerAppTool(server, "read_workflow_snapshot", {
   const released = await isReleased(path, run);
   if (!released && run.panelKey && run.panelId && observed.mode === "fullscreen") {
     const presence = join(path, "panel-presence");
-    await mkdir(presence, { recursive: true, mode: 0o700 });
-    await writeFile(join(presence, run.panelId), "", { mode: 0o600 });
-    if (await isReleased(path, run)) await rm(join(presence, run.panelId), { force: true });
+    const marker = join(presence, run.panelId);
+    // An existing empty marker only records that the panel opened.
+    if (!await hasEmptyPresence(marker)) {
+      await mkdir(presence, { recursive: true, mode: 0o700 });
+      await writeFile(marker, "", { mode: 0o600 });
+      if (await isReleased(path, run)) await rm(marker, { force: true });
+    }
   }
   for (const key of ["running", "moving", "settled"]) {
     if (observed[key]) observed[key] = observed[key].slice(0, 500);

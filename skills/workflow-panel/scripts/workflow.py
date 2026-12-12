@@ -330,11 +330,9 @@ def decode_transcript_event(line: bytes) -> dict | None:
 
 def arm_transcript(file):
     turn = None
-    while True:
-        offset = file.tell()
-        line = file.readline()
+    for line in file:
         if not line.endswith(b"\n"):
-            file.seek(offset)
+            file.seek(-len(line), os.SEEK_CUR)
             break
         event = decode_transcript_event(line)
         if event is None:

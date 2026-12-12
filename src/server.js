@@ -157,19 +157,22 @@ async function hasEmptyPresence(file) {
   }
 }
 
-async function waitForSnapshot(run, after) {
+async function waitForSnapshot(run, after, requestSignal) {
   const path = join(home, "workflow-panels", run.threadId);
   const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, requestSignal]);
+  signal.throwIfAborted();
   let changed;
   const update = new Promise((resolve) => { changed = resolve; });
-  const watcher = watch(path, { signal: controller.signal }, (_event, name) => {
+  const watcher = watch(path, { signal }, (_event, name) => {
     if (name === "workflow.html" || name === "viewer.json") changed();
   });
   watcher.on("error", changed);
   try {
     const snapshot = await readSnapshot(run);
     if (snapshot.version !== after) return snapshot;
-    await Promise.race([update, sleep(6500, undefined, { signal: controller.signal })]);
+    await Promise.race([update, sleep(6500, undefined, { signal })]);
+    signal.throwIfAborted();
     return await readSnapshot(run);
   } finally {
     controller.abort();
@@ -212,7 +215,7 @@ registerAppTool(server, "read_workflow_snapshot", {
   inputSchema: panelRun.extend({ observed: observedPanel, after: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
   annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
   _meta: { ui: { visibility: ["app"] } },
-}, async ({ observed, after, ...run }) => {
+}, async ({ observed, after, ...run }, { mcpReq }) => {
   const initial = await readSnapshot(run);
   const path = join(home, "workflow-panels", run.threadId);
   const released = await isReleased(path, run);
@@ -236,7 +239,7 @@ registerAppTool(server, "read_workflow_snapshot", {
     await appendFile(join(path, "app-events.jsonl"),
       `${JSON.stringify({ at: new Date().toISOString(), ...observed })}\n`, { mode: 0o600 });
   }
-  const { main, version } = after && initial.version === after ? await waitForSnapshot(run, after) : initial;
+  const { main, version } = after && initial.version === after ? await waitForSnapshot(run, after, mcpReq.signal) : initial;
   return { content: [], structuredContent: { version, main: version === after ? "" : main } };
 });
 

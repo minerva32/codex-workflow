@@ -12,6 +12,8 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Desktop
 
+- Jump to an unfinished prerequisite from a waiting stage and highlight the dependency in the graph.
+- Inspect the added and changed stages after an additional request is applied, including before and after values.
 - Preserve the authored DAG across confirmed goal continuations, including completed results and retry history.
 - Show a follow-up request as under review until the snapshot that acknowledges it is published.
 - Update a changed stage in place and reuse graph geometry and inspector references across progress snapshots.

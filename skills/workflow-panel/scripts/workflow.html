@@ -31,6 +31,12 @@
     header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .35rem .75rem; }
     .top { color: var(--muted); font-size: .82rem; font-weight: 650; }
     .top span { font-variant-numeric: tabular-nums; }
+    .steering-status {
+      padding: 0; border: 0; border-radius: .25rem; background: transparent;
+      color: var(--accent); font: inherit; cursor: pointer;
+      text-decoration: underline; text-underline-offset: .16em;
+    }
+    .steering-status:hover { color: var(--text); }
     .connection-status:not(:empty) { margin-top: .3rem; color: var(--danger); font-size: .82rem; }
     progress { display: block; width: 100%; height: .28rem; appearance: none; border: 0; border-radius: 1rem; background: var(--line); accent-color: var(--accent); }
     progress::-webkit-progress-bar { border-radius: inherit; background: var(--line); }
@@ -154,9 +160,18 @@
     .node-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: .88rem; line-height: 1.35; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere; }
     @container (max-width: 23rem) { .node-name { -webkit-line-clamp: 3; } }
     .node:hover { border-color: var(--edge); }
-    .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible, .active-stages:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible, .active-stages:focus-visible, .steering-status:focus-visible, .prereq-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .node:is(.in_progress, .verifying) { border-color: var(--accent); background: color-mix(in srgb, var(--selection) 48%, var(--card)); }
     .node[aria-pressed="true"] { border-color: var(--accent); background: var(--selection); }
+    .node[data-steering-highlight] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 36%, transparent); }
+    @media (prefers-reduced-motion: no-preference) {
+      .node[data-steering-highlight="pulse"] { animation: steering-highlight-pulse 600ms var(--ease-out); }
+    }
+    @keyframes steering-highlight-pulse {
+      0% { box-shadow: 0 0 0 0px color-mix(in srgb, var(--accent) 55%, transparent); }
+      40% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 32%, transparent); }
+      100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 36%, transparent); }
+    }
     .state { color: var(--muted); font-size: .73rem; font-weight: 600; }
     .node-meta { display: flex; align-items: baseline; gap: .45rem; min-width: 0; width: 100%; }
     .node-meta .state { flex: none; }
@@ -181,6 +196,9 @@
     .edge:is(.running, .completing) .flow { display: block; stroke: var(--accent); }
     .edge.completing .tip { stroke: var(--accent); }
     .edge.completing .settled-line { stroke: var(--success); stroke-width: 1.45; stroke-dasharray: 1 1; }
+    .edge.prereq-focus { display: inline; stroke: var(--accent); stroke-width: 2.2; }
+    .edge.prereq-focus .settled-line { display: block; stroke: var(--accent); stroke-width: 2.2; }
+    .edge.prereq-focus .tip { stroke: var(--accent); stroke-width: 2.2; }
     .workflow-pc-motion .node:is(.in_progress, .verifying, .completed) { border-color: transparent; }
     .workflow-outline-layer { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; fill: none; }
     .workflow-outline-layer path { stroke-linecap: round; stroke-linejoin: round; }
@@ -198,6 +216,26 @@
     .stage-update { margin-top: .6rem; padding-top: .5rem; border-top: 1px solid var(--line); }
     .stage-update h3 { margin: 0 0 .14rem; color: var(--muted); font-size: .73rem; font-weight: 650; }
     .stage-update .summary { overflow-wrap: anywhere; white-space: pre-wrap; }
+    .stage-prereqs, .stage-steering { margin-top: .6rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+    .stage-prereqs h3, .stage-steering h3 { margin: 0 0 .35rem; color: var(--muted); font-size: .73rem; font-weight: 650; }
+    .prereq-list, .steering-changes { display: grid; gap: .3rem; list-style: none; margin: 0; padding: 0; }
+    .prereq-button {
+      display: flex; align-items: baseline; justify-content: space-between; gap: .5rem;
+      width: 100%; padding: .35rem .5rem; border: 1px solid var(--line); border-radius: .45rem;
+      background: var(--surface); color: var(--text); font: inherit; font-size: .82rem; text-align: start; cursor: pointer;
+      transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+    }
+    .prereq-button:hover { border-color: var(--accent); background: color-mix(in srgb, var(--selection) 48%, var(--card)); }
+    .prereq-name { min-width: 0; overflow-wrap: anywhere; font-weight: 550; }
+    .prereq-button .state { flex: none; }
+    .prereq-button:is([data-status="in_progress"], [data-status="verifying"]) .state { color: var(--accent); }
+    .prereq-button:is([data-status="failed"], [data-status="blocked"]) .state { color: var(--danger); }
+    .steering-change-item { font-size: .8rem; }
+    .steering-change-field { display: inline-block; margin-bottom: .14rem; color: var(--accent); font-size: .73rem; font-weight: 650; }
+    .steering-diff { display: grid; gap: .12rem; }
+    .steering-diff p { overflow-wrap: anywhere; white-space: pre-wrap; }
+    .steering-before { color: var(--muted); }
+    .steering-label { display: inline-block; min-width: 2rem; color: var(--muted); font-size: .72rem; font-weight: 600; }
     .attempt-history { margin-top: .6rem; padding-top: .5rem; border-top: 1px solid var(--line); font-size: .78rem; }
     .attempt-history summary { width: fit-content; color: var(--muted); cursor: pointer; }
     .attempt-history summary:hover { color: var(--accent); }
@@ -216,7 +254,7 @@
     }
     @media (prefers-reduced-motion: reduce) {
       .graph-tools .motion-toggle { display: none; }
-      .node, .edge { transition: none; }
+      .node, .edge, .prereq-button { transition: none; }
     }
   </style>
 </head>
@@ -304,6 +342,13 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   let motionPaused = false;
   let following = true;
   let pan;
+  const steeringReviewSuffix = '추가 요청 검토 중';
+  const steeringAppliedSuffix = '추가 요청 반영 완료';
+  let emphasizedEdgeKey;
+  let steeringBaseline = null;
+  let appliedSteering = null;
+  let steeringHighlightTimer;
+  const steeringHighlightedSteps = new Set();
   const fragTemplate = document.createElement('template');
   const desktopApp = () => continuous && !document.documentElement.hasAttribute('data-workflow-inline');
   const motionEnabled = () => !reduceMotion.matches && !motionPaused;
@@ -316,6 +361,174 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
 
   function setAttribute(element, name, value) {
     if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+  }
+
+  function clearEmphasizedEdge() {
+    if (!emphasizedEdgeKey) return;
+    edges.get(emphasizedEdgeKey)?.classList.remove('prereq-focus');
+    emphasizedEdgeKey = undefined;
+  }
+
+  function setEmphasizedEdge(key, animate = false) {
+    if (emphasizedEdgeKey && emphasizedEdgeKey !== key) {
+      edges.get(emphasizedEdgeKey)?.classList.remove('prereq-focus');
+    }
+    emphasizedEdgeKey = key;
+    const edge = key ? edges.get(key) : undefined;
+    if (!edge) return;
+    edge.classList.add('prereq-focus');
+    graphSvg.append(edge);
+    if (animate && motionEnabled()) {
+      edgeParts.get(edge)?.line?.animate([{ opacity: .35 }, { opacity: 1 }], { duration: 360, easing: 'ease-out' });
+    }
+  }
+
+  function clearSteeringHighlight() {
+    if (steeringHighlightTimer !== undefined) {
+      clearTimeout(steeringHighlightTimer);
+      steeringHighlightTimer = undefined;
+    }
+    for (const id of steeringHighlightedSteps) {
+      nodes?.get(id)?.removeAttribute('data-steering-highlight');
+    }
+    steeringHighlightedSteps.clear();
+  }
+
+  function applySteeringHighlight(stepIds) {
+    clearSteeringHighlight();
+    const mode = motionEnabled() ? 'pulse' : 'static';
+    for (const id of stepIds) {
+      const node = nodes.get(id);
+      if (!node) continue;
+      node.setAttribute('data-steering-highlight', mode);
+      steeringHighlightedSteps.add(id);
+    }
+    if (steeringHighlightedSteps.size) {
+      steeringHighlightTimer = setTimeout(clearSteeringHighlight, 1800);
+    }
+  }
+
+  function readWorkflowMeta(mainEl) {
+    let planId = '';
+    let requestId = '';
+    for (let child = mainEl.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 8) {
+        const text = child.data.trim();
+        const planStamp = /^WorkFlow plan: (\d+)$/.exec(text);
+        const receipt = /^WorkFlow request: ([A-Za-z0-9_-]{1,128})$/.exec(text);
+        if (planStamp) planId = BigInt(planStamp[1]);
+        else if (receipt) requestId = receipt[1];
+      } else if (child.nodeType === 1) {
+        break;
+      }
+    }
+    return { planId, requestId };
+  }
+
+  function captureAuthoredStages() {
+    const names = new Map();
+    for (const [id, info] of nodeInfo) names.set(id, info.nameEl.textContent);
+    const stages = new Map();
+    for (const [id, info] of nodeInfo) {
+      const after = [...info.after];
+      stages.set(id, {
+        name: names.get(id),
+        detail: info.node.dataset.detail ?? '',
+        afterKey: after.join(' '),
+        afterText: after.map(depId => names.get(depId) ?? depId).join(' · '),
+      });
+    }
+    return stages;
+  }
+
+  function diffAuthoredStages(beforeStages, afterStages) {
+    const changes = new Map();
+    for (const [id, current] of afterStages) {
+      const before = beforeStages.get(id);
+      if (!before) {
+        const fields = [{ field: '이름', after: current.name }];
+        if (current.detail) fields.push({ field: '설명', after: current.detail });
+        if (current.afterText) fields.push({ field: '선행 작업', after: current.afterText });
+        changes.set(id, { added: true, fields });
+        continue;
+      }
+      const fields = [];
+      if (before.name !== current.name) {
+        fields.push({ field: '이름', before: before.name, after: current.name });
+      }
+      if (before.detail !== current.detail) {
+        fields.push({ field: '설명', before: before.detail || '없음', after: current.detail || '없음' });
+      }
+      if (before.afterKey !== current.afterKey) {
+        fields.push({ field: '선행 작업', before: before.afterText || '없음', after: current.afterText || '없음' });
+      }
+      if (fields.length) changes.set(id, { added: false, fields });
+    }
+    return changes;
+  }
+
+  function syncSteeringState(sourceMain, headerText) {
+    const previousKey = appliedSteering?.key ?? '';
+    const top = sourceMain.querySelector('.top');
+    const meta = readWorkflowMeta(sourceMain);
+    const isAuthored = meta.planId !== '' && !top?.dataset.workflowTurn;
+    const isReviewing = headerText.endsWith(steeringReviewSuffix);
+    const isApplied = headerText.endsWith(steeringAppliedSuffix);
+    if (!isAuthored || (!isReviewing && !isApplied)) {
+      steeringBaseline = null;
+      if (appliedSteering) {
+        appliedSteering = null;
+        clearSteeringHighlight();
+      }
+      return previousKey !== '';
+    }
+    if (isReviewing) {
+      if (appliedSteering) {
+        appliedSteering = null;
+        clearSteeringHighlight();
+      }
+      if (!steeringBaseline || meta.planId > steeringBaseline.planId) {
+        steeringBaseline = { planId: meta.planId, requestId: meta.requestId, stages: captureAuthoredStages() };
+      }
+      return previousKey !== '';
+    }
+    const appliedKey = meta.requestId && `${meta.planId}:${meta.requestId}`;
+    if (appliedKey && appliedSteering?.key === appliedKey) return false;
+    if (appliedKey && steeringBaseline && meta.planId > steeringBaseline.planId
+      && meta.requestId !== steeringBaseline.requestId) {
+      const changes = diffAuthoredStages(steeringBaseline.stages, captureAuthoredStages());
+      appliedSteering = changes.size ? { key: appliedKey, changes } : null;
+    } else {
+      appliedSteering = null;
+    }
+    steeringBaseline = null;
+    if (!appliedSteering) clearSteeringHighlight();
+    return (appliedSteering?.key ?? '') !== previousKey;
+  }
+
+  function syncHeaderStatus(rawText) {
+    const span = headerRefs.topSpan;
+    const clickable = Boolean(appliedSteering?.changes.size) && rawText.endsWith(steeringAppliedSuffix);
+    if (!clickable) {
+      headerRefs.steeringBtn = null;
+      headerRefs.steeringPrefix = null;
+      setText(span, rawText);
+      return;
+    }
+    const prefix = rawText.slice(0, rawText.length - steeringAppliedSuffix.length);
+    if (headerRefs.steeringBtn && span.contains(headerRefs.steeringBtn)) {
+      if (headerRefs.steeringPrefix.data !== prefix) headerRefs.steeringPrefix.data = prefix;
+      return;
+    }
+    const prefixNode = document.createTextNode(prefix);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'steering-status';
+    button.textContent = steeringAppliedSuffix;
+    button.title = '추가 요청으로 바뀐 단계 보기';
+    span.replaceChildren(prefixNode, button);
+    headerRefs.steeringPrefix = prefixNode;
+    headerRefs.steeringBtn = button;
   }
 
   function indexNodes(container) {
@@ -488,6 +701,22 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
     const assigneeWrap = detail.querySelector('.detail-assignee');
     const updateWrap = detail.querySelector('.stage-update');
+    const prereqWrap = document.createElement('div');
+    prereqWrap.className = 'stage-prereqs';
+    prereqWrap.hidden = true;
+    const prereqHeading = document.createElement('h3');
+    prereqHeading.textContent = '미완료 선행 작업';
+    const prereqList = document.createElement('ul');
+    prereqList.className = 'prereq-list';
+    prereqWrap.append(prereqHeading, prereqList);
+    const steeringWrap = document.createElement('div');
+    steeringWrap.className = 'stage-steering';
+    steeringWrap.hidden = true;
+    const steeringHeading = document.createElement('h3');
+    const steeringList = document.createElement('ul');
+    steeringList.className = 'steering-changes';
+    steeringWrap.append(steeringHeading, steeringList);
+    updateWrap.after(prereqWrap, steeringWrap);
     const historyWrap = detail.querySelector('.attempt-history');
     detailRefs = {
       detail,
@@ -498,6 +727,11 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       updateWrap,
       updateHeading: updateWrap.querySelector('h3'),
       updateSummary: updateWrap.querySelector('.summary'),
+      prereqWrap,
+      prereqList,
+      steeringWrap,
+      steeringHeading,
+      steeringList,
       historyWrap,
       historyCount: historyWrap?.querySelector('.attempt-count') ?? null,
       historyList: historyWrap?.querySelector('ol') ?? null,
@@ -505,6 +739,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       upstream: detail.querySelector('.upstream'),
       downstream: detail.querySelector('.downstream'),
     };
+    const initialHeaderText = headerRefs.topSpan.textContent;
+    syncSteeringState(main, initialHeaderText);
+    syncHeaderStatus(initialHeaderText);
     mountTasks(previousNodes);
     let firstActive, firstAlert, firstPending, lastNode;
     for (const node of nodes.values()) {
@@ -513,14 +750,15 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       else if (!firstPending && node.classList.contains('pending')) firstPending = node;
       lastNode = node;
     }
-    selectNode(nodes.get(preferredStep) ?? firstActive ?? firstAlert ?? firstPending ?? lastNode);
+    selectNode(nodes.get(preferredStep) ?? firstActive ?? firstAlert ?? firstPending ?? lastNode, { keepEmphasis: Boolean(previousNodes) });
     graphObserver.observe(graph);
     graphObserver.observe(graph.parentElement);
     for (const node of nodes.values()) graphObserver.observe(node);
   }
 
-  function selectNode(node) {
+  function selectNode(node, { keepEmphasis = false } = {}) {
     const changedStep = selected?.dataset.step !== node.dataset.step;
+    if (changedStep && !keepEmphasis) clearEmphasizedEdge();
     if (selected !== node) {
       selected?.setAttribute('aria-pressed', 'false');
       if (selected) taskButtons.get(selected.dataset.step)?.setAttribute('aria-pressed', 'false');
@@ -564,6 +802,82 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const updateHidden = !text && status !== 'completed';
     if (refs.updateWrap.hidden !== updateHidden) refs.updateWrap.hidden = updateHidden;
     setAttribute(refs.updateWrap, 'data-kind', message ? (finished ? 'result' : 'progress') : '');
+    const prereqWrap = refs.prereqWrap;
+    const showPrereqs = status === 'pending' || status === 'blocked';
+    const incompletePrereqs = showPrereqs
+      ? info.after.map(depId => nodeInfo.get(depId)).filter(dep => dep && nodeStatus(dep.node) !== 'completed')
+      : [];
+    const prereqKey = incompletePrereqs
+      .map(dep => `${dep.node.dataset.step}:${nodeStatus(dep.node)}:${dep.stateEl.textContent}:${dep.nameEl.textContent}`)
+      .join('|');
+    if (prereqWrap.dataset.record !== prereqKey) {
+      const focusedPrereq = prereqWrap.contains(document.activeElement)
+        ? document.activeElement.closest('.prereq-button')?.dataset.prereqStep
+        : undefined;
+      prereqWrap.dataset.record = prereqKey;
+      prereqWrap.hidden = incompletePrereqs.length === 0;
+      refs.prereqList.replaceChildren(...incompletePrereqs.map(dep => {
+        const item = document.createElement('li');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'prereq-button';
+        button.dataset.prereqStep = dep.node.dataset.step;
+        button.dataset.status = nodeStatus(dep.node);
+        const name = document.createElement('span');
+        name.className = 'prereq-name';
+        name.textContent = dep.nameEl.textContent;
+        const state = document.createElement('span');
+        state.className = 'state';
+        state.textContent = dep.stateEl.textContent;
+        button.append(name, state);
+        item.append(button);
+        return item;
+      }));
+      if (focusedPrereq) {
+        const restore = refs.prereqList.querySelector(`.prereq-button[data-prereq-step="${focusedPrereq}"]`)
+          ?? refs.prereqList.querySelector('.prereq-button');
+        restore?.focus({ preventScroll: true });
+      }
+    }
+    const steeringWrap = refs.steeringWrap;
+    const change = appliedSteering?.changes.get(selected.dataset.step);
+    const steeringKey = change ? `${appliedSteering.key}:${selected.dataset.step}` : '';
+    if (steeringWrap.dataset.record !== steeringKey) {
+      steeringWrap.dataset.record = steeringKey;
+      steeringWrap.hidden = !change;
+      if (change) {
+        setText(refs.steeringHeading, change.added ? '추가 요청으로 추가된 단계' : '추가 요청 변경 사항');
+        refs.steeringList.replaceChildren(...change.fields.map(entry => {
+          const item = document.createElement('li');
+          item.className = 'steering-change-item';
+          const field = document.createElement('strong');
+          field.className = 'steering-change-field';
+          field.textContent = entry.field;
+          const diff = document.createElement('div');
+          diff.className = 'steering-diff';
+          if (entry.before !== undefined) {
+            const beforeP = document.createElement('p');
+            beforeP.className = 'steering-before';
+            const beforeLabel = document.createElement('span');
+            beforeLabel.className = 'steering-label';
+            beforeLabel.textContent = '이전';
+            beforeP.append(beforeLabel, entry.before);
+            diff.append(beforeP);
+          }
+          const afterP = document.createElement('p');
+          afterP.className = 'steering-after';
+          const afterLabel = document.createElement('span');
+          afterLabel.className = 'steering-label';
+          afterLabel.textContent = change.added ? '내용' : '변경';
+          afterP.append(afterLabel, entry.after);
+          diff.append(afterP);
+          item.append(field, diff);
+          return item;
+        }));
+      } else {
+        refs.steeringList.replaceChildren();
+      }
+    }
     const history = refs.historyWrap;
     if (history) {
       if (changedStep) history.open = false;
@@ -944,6 +1258,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     else connectedEdges.delete(edge);
     edge.classList.toggle('running', running);
     edge.classList.toggle('completed', completed);
+    const edgeKey = `${sourceId}:${id}`;
+    if (edgeKey === emphasizedEdgeKey && completed) emphasizedEdgeKey = undefined;
+    edge.classList.toggle('prereq-focus', edgeKey === emphasizedEdgeKey);
     let completing = false;
     if (source && completed && start !== undefined && !reduceMotion.matches && statusTime() < start + completionTravel) {
       if (!edge.classList.contains('completing')) {
@@ -1260,10 +1577,15 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
     const activeNameChanged = nameChanged && isActive(node);
     if (activeNameChanged) activeChoicesDirty = true;
+    const selectedInfo = selected ? nodeInfo.get(selected.dataset.step) : null;
+    const selectedPrereqChanged = Boolean(selectedInfo
+      && (selected.classList.contains('pending') || selected.classList.contains('blocked'))
+      && selectedInfo.after.includes(node.dataset.step)
+      && (stateChanged || stateTextChanged || nameChanged));
     return {
       stateChanged, attemptChanged, restarted, nameChanged,
       activeNameChanged,
-      inspectorChanged: nameChanged || (node === selected && (detailChanged || stateTextChanged)),
+      inspectorChanged: nameChanged || selectedPrereqChanged || (node === selected && (detailChanged || stateTextChanged)),
     };
   }
 
@@ -1349,11 +1671,16 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const zoom = Number(graph.style.zoom) || 1;
       const focused = document.activeElement;
       const focusedTaskStep = main.contains(focused) ? focused?.dataset.taskStep : undefined;
-      const control = ['.viewport', '.follow-toggle', '.motion-toggle', '.active-stages', '.attempt-history summary']
+      const focusedPrereqStep = main.contains(focused) ? focused?.dataset.prereqStep : undefined;
+      const control = ['.viewport', '.follow-toggle', '.motion-toggle', '.active-stages', '.attempt-history summary', '.steering-status']
         .find(selector => main.contains(focused) && focused.matches(selector));
       const selectedStep = selected.dataset.step;
       const historyWasOpen = detailRefs.historyWrap?.open;
       const previousNodes = sameTurn ? nodes : undefined;
+      if (!sameTurn) {
+        clearEmphasizedEdge();
+        clearSteeringHighlight();
+      }
       let shouldFollow = !sameTurn || !incoming.has(selectedStep);
       let restarted;
       for (const [id, node] of incoming) {
@@ -1371,9 +1698,17 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       const sameSelection = sameTurn && selected.dataset.step === selectedStep;
       if (sameSelection && history && !history.hidden) history.open = historyWasOpen;
       if (sameTurn) {
+        if (steeringHighlightedSteps.size) {
+          const mode = motionEnabled() ? 'pulse' : 'static';
+          for (const id of steeringHighlightedSteps) nodes.get(id)?.setAttribute('data-steering-highlight', mode);
+        }
         setGraphZoom(zoom);
         graph.parentElement.scrollTo({left: scrollLeft, top: scrollTop, behavior: 'instant'});
-        (focusedTaskStep ? taskButtons.get(focusedTaskStep) : nodes.get(focused?.dataset.step))?.focus({preventScroll: true});
+        if (focusedPrereqStep && sameSelection) {
+          detailRefs.prereqList.querySelector(`.prereq-button[data-prereq-step="${focusedPrereqStep}"]`)?.focus({preventScroll: true});
+        } else {
+          (focusedTaskStep ? taskButtons.get(focusedTaskStep) : nodes.get(focused?.dataset.step))?.focus({preventScroll: true});
+        }
       }
       if (control && (control !== '.attempt-history summary' || sameSelection && !history?.hidden)) {
         main.querySelector(control)?.focus({preventScroll: true});
@@ -1381,12 +1716,13 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       syncMotionControl();
       followCurrentWork(restarted, shouldFollow);
       drawEdges(previousNodes);
+      if (emphasizedEdgeKey && !edges.has(emphasizedEdgeKey)) emphasizedEdgeKey = undefined;
       return;
     }
 
     setText(headerRefs.h1, next.querySelector('h1').textContent);
     setText(headerRefs.topP, nextTop.querySelector('p').textContent);
-    setText(headerRefs.topSpan, nextTop.querySelector('span').textContent);
+    const nextHeaderText = nextTop.querySelector('span').textContent;
     const nextProgress = next.querySelector('progress');
     if (headerRefs.progress.max !== nextProgress.max) headerRefs.progress.max = nextProgress.max;
     if (headerRefs.progress.value !== nextProgress.value) headerRefs.progress.value = nextProgress.value;
@@ -1405,8 +1741,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       activeNameChanged ||= delta.activeNameChanged;
       inspectorChanged ||= delta.inspectorChanged;
     }
+    const steeringChanged = syncSteeringState(next, nextHeaderText);
+    syncHeaderStatus(nextHeaderText);
     if (statusesChanged) rebuildActiveList();
-    if (inspectorChanged) updateInspector(false, namesChanged);
+    if (inspectorChanged || steeringChanged) updateInspector(false, namesChanged);
     if (statusesChanged || attemptsChanged) followCurrentWork(restarted);
     else if (activeNameChanged) followCurrentWork(undefined, false);
     if (statusesChanged || attemptsChanged) scheduleEdges();
@@ -1475,6 +1813,41 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   });
 
   document.addEventListener('click', event => {
+    const prereqButton = event.target.closest('.prereq-button');
+    if (prereqButton) {
+      const target = nodes.get(prereqButton.dataset.prereqStep);
+      if (target && selected) {
+        const edgeKey = `${target.dataset.step}:${selected.dataset.step}`;
+        setFollowing(false);
+        const previousZoom = graph.style.zoom;
+        setGraphZoom(1);
+        selectNode(target, { keepEmphasis: true });
+        setEmphasizedEdge(edgeKey, true);
+        target.focus({ preventScroll: true });
+        scrollNodesIntoView([target]);
+        if (graph.style.zoom !== previousZoom) scheduleEdges();
+      }
+      return;
+    }
+    const steeringButton = event.target.closest('.steering-status');
+    if (steeringButton && appliedSteering?.changes.size) {
+      const affected = [...appliedSteering.changes.keys()].filter(id => nodes.has(id));
+      if (affected.length) {
+        setFollowing(false);
+        const currentIndex = selected ? affected.indexOf(selected.dataset.step) : -1;
+        const targetId = currentIndex >= 0 && affected.length > 1
+          ? affected[(currentIndex + 1) % affected.length]
+          : affected[0];
+        const target = nodes.get(targetId);
+        const previousZoom = graph.style.zoom;
+        setGraphZoom(1);
+        if (target && target !== selected) selectNode(target);
+        applySteeringHighlight(affected);
+        if (target) scrollNodesIntoView([target]);
+        if (graph.style.zoom !== previousZoom) scheduleEdges();
+      }
+      return;
+    }
     const taskButton = event.target.closest('.workflow-task');
     if (taskButton) {
       const node = nodes.get(taskButton.dataset.taskStep);
@@ -1499,6 +1872,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (followControl) {
       setFollowing(!following);
       if (following) {
+        clearEmphasizedEdge();
         followControl.focus({preventScroll: true});
         followCurrentWork(activeList.at(-1));
       }
@@ -1591,7 +1965,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       timer = setTimeout(refresh, delay);
     }
     timer = setTimeout(refresh, 0);
-    signal?.addEventListener('abort', () => clearTimeout(timer), {once: true});
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      clearSteeringHighlight();
+    }, {once: true});
   }
 }
 

@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
@@ -34,12 +34,34 @@ impl<'a> Store<'a> {
     }
 
     pub(crate) fn restore(&self, plan: &mut Plan) -> Result<()> {
+        let continuation = plan.take_continuation_marker()?;
+        if let Some(stamp) = continuation {
+            self.check_continuation(stamp)?;
+        }
         match read_json(&self.state) {
-            Ok(previous) => plan.restore_history(previous, true),
-            Err(ReadError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
-            Err(ReadError::Json(error)) if error.is_syntax() || error.is_eof() => {}
+            Ok(mut previous) => {
+                if continuation.is_some() {
+                    plan.restore_continuation(&mut previous)?;
+                }
+                plan.restore_history(previous, true);
+            }
+            Err(ReadError::Io(error))
+                if continuation.is_none() && error.kind() == ErrorKind::NotFound => {}
+            Err(ReadError::Json(error))
+                if continuation.is_none() && (error.is_syntax() || error.is_eof()) => {}
             Err(error) => return Err(error.into()),
         }
+        Ok(())
+    }
+
+    fn check_continuation(&self, stamp: u128) -> Result<()> {
+        let html = fs::read_to_string(&self.html)?;
+        ensure!(
+            html.split_once("<main>").is_some_and(|(_, tail)| {
+                tail.starts_with(&format!("\n  <!-- WorkFlow plan: {stamp} -->"))
+            }),
+            "The saved WorkFlow plan changed. Read its latest authored stamp before continuing."
+        );
         Ok(())
     }
 
@@ -62,6 +84,9 @@ impl<'a> Store<'a> {
     pub(crate) fn queue_revision(&self, plan: &Plan) -> Result<()> {
         let previous: Plan = read_json(&self.state)?;
         plan.check_live_revision(&previous)?;
+        if let Some(stamp) = plan.continuation_marker()? {
+            self.check_continuation(stamp)?;
+        }
         write_json(&self.revision, plan)
     }
 
@@ -81,8 +106,15 @@ impl<'a> Store<'a> {
             return Ok(());
         };
         revised.check_live_revision(plan)?;
+        let continuation = revised.take_continuation_marker()?;
+        if let Some(stamp) = continuation {
+            self.check_continuation(stamp)?;
+        }
         std::mem::swap(plan, &mut revised);
         plan.keep_tracked_state(&mut revised);
+        if continuation.is_some() {
+            plan.restore_continuation(&mut revised)?;
+        }
         plan.restore_history(revised, false);
         plan.settle_joins();
         self.authored = fs::metadata(&self.revision)?.modified()?;
@@ -178,6 +210,58 @@ mod tests {
         let updated_marker = format!("<main>\n  <!-- WorkFlow plan: {expected_revision_nanos} -->");
         assert_eq!(updated_html.matches(&updated_marker).count(), 1);
         assert!(updated_html.contains("Second"));
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_only_the_saved_revision_and_carries_stable_results_and_attempts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path(), "<body><!-- workflow --></body>");
+        let previous: Plan = serde_json::from_value(json!({
+            "title": "Resume confirmed",
+            "steps": [
+                {"name":"Evidence","status":"completed","result":"verified report"},
+                {"name":"Working","status":"in_progress","progress":"last milestone"},
+                {"name":"Retry","status":"cancelled","attempt":2,"result":"stop evidence"},
+                {"name":"Fresh","status":"completed","result":"unrelated old result"}
+            ]
+        }))?;
+        store.publish(&previous)?;
+        let marker = store
+            .authored
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        let next = |marker: Option<String>| {
+            let mut plan = json!({
+                "title": "Resume confirmed", "steps": [
+                    {"name":"Evidence","status":"pending"},
+                    {"name":"Working","status":"in_progress"},
+                    {"name":"Retry","status":"pending","attempt":3,"agent":"new_attempt"},
+                    {"name":"Replacement","status":"pending"}
+                ]
+            });
+            if let Some(marker) = marker {
+                plan["continues_from"] = json!(marker);
+            }
+            serde_json::from_value::<Plan>(plan)
+        };
+        let mut ordinary = next(None)?;
+        store.restore(&mut ordinary)?;
+        assert_eq!(ordinary.steps[0].status, crate::model::Status::Pending);
+        assert!(ordinary.steps[0].result.is_none());
+        let mut stale = next(Some((marker - 1).to_string()))?;
+        assert!(store.restore(&mut stale).is_err());
+
+        let mut resumed = next(Some(marker.to_string()))?;
+        store.restore(&mut resumed)?;
+        assert_eq!(resumed.steps[0].status, crate::model::Status::Completed);
+        assert_eq!(resumed.steps[0].result.as_deref(), Some("verified report"));
+        assert_eq!(resumed.steps[1].progress.as_deref(), Some("last milestone"));
+        assert_eq!(resumed.steps[2].attempt().get(), 3);
+        let state = serde_json::to_value(&resumed)?;
+        assert_eq!(state["steps"][2]["history"][0]["summary"], "stop evidence");
+        assert!(resumed.steps[3].result.is_none());
+        assert!(state.get("continues_from").is_none());
         Ok(())
     }
 }

@@ -1,3 +1,6 @@
+#[path = "turn_lineage.rs"]
+mod turn_lineage;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -8,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
+use self::turn_lineage::{Attribution, Lineage};
 use crate::panels::fingerprint;
 use chrono::DateTime;
 use regex::Regex;
@@ -47,28 +51,29 @@ impl Turns {
             return None;
         }
         let turn = cursor.turn.as_ref()?;
-        let revision = main
+        let authored = main
             .strip_prefix("<main>\n  <!-- WorkFlow plan: ")
             .and_then(|tail| tail.split_once(" -->"))
             .and_then(|(stamp, _)| stamp.parse::<u64>().ok())
             .and_then(|nanos| {
                 SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(nanos))
-            })
-            .unwrap_or(snapshot_time);
-        if turn.started > revision {
+            });
+        if !turn.lineage.owns_plan(authored, snapshot_time) {
             return Some(turn.markup());
         }
         if turn.state != State::Running {
             return settle_authored(main, turn.state);
         }
-        if turn.steering.at().is_some_and(|when| when > revision) {
-            return Some(main.replacen(
-                "</span></header>",
-                " · 추가 요청 검토 중</span></header>",
-                1,
-            ));
-        }
-        None
+        turn.steering.as_ref().map(|steer| {
+            let applied = authored.is_some_and(|at| at > steer.at)
+                && applied_request(main) == Some(steer.id.as_str());
+            let label = if applied {
+                " · 추가 요청 반영 완료</span></header>"
+            } else {
+                " · 추가 요청 검토 중</span></header>"
+            };
+            main.replacen("</span></header>", label, 1)
+        })
     }
 
     pub(crate) fn transcript_path(&self, thread: &str) -> Option<PathBuf> {
@@ -168,12 +173,25 @@ impl Cursor {
                 else {
                     return;
                 };
+                let previous = self.turn.as_ref().map(|turn| {
+                    (
+                        turn.id.as_str(),
+                        &turn.lineage,
+                        turn.state == State::Cancelled,
+                    )
+                });
+                let lineage = Lineage::start(
+                    id,
+                    started.into(),
+                    event.turn_attribution.as_ref(),
+                    previous,
+                );
                 self.turn = Some(Turn {
                     id: id.to_owned(),
-                    started: started.into(),
+                    lineage,
                     state: State::Running,
-                    last_request: None,
-                    steering: Steering::None,
+                    requests: Vec::new(),
+                    steering: None,
                     work_label: None,
                 });
             }
@@ -216,6 +234,8 @@ struct TurnEvent<'a> {
     kind: &'a str,
     turn_id: Option<&'a str>,
     #[serde(borrow)]
+    turn_attribution: Option<Attribution<'a>>,
+    #[serde(borrow)]
     item: Option<Item<'a>>,
 }
 
@@ -233,40 +253,25 @@ struct Item<'a> {
 
 struct Turn {
     id: String,
-    started: SystemTime,
+    lineage: Lineage,
     state: State,
-    last_request: Option<String>,
-    steering: Steering,
+    requests: Vec<String>,
+    steering: Option<Steering>,
     work_label: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-enum Steering {
-    None,
-    Reviewing(SystemTime),
-    Resumed(SystemTime),
+struct Steering {
+    at: SystemTime,
+    id: String,
 }
 
-impl Steering {
-    const fn at(self) -> Option<SystemTime> {
-        match self {
-            Self::None => None,
-            Self::Reviewing(at) | Self::Resumed(at) => Some(at),
-        }
-    }
-
-    const fn is_reviewing(self) -> bool {
-        match self {
-            Self::Reviewing(_) => true,
-            Self::None | Self::Resumed(_) => false,
-        }
-    }
-
-    fn resume(&mut self) {
-        if let Self::Reviewing(at) = *self {
-            *self = Self::Resumed(at);
-        }
-    }
+fn applied_request(main: &str) -> Option<&str> {
+    main.strip_prefix("<main>\n  <!-- WorkFlow plan: ")?
+        .split_once(" -->")?
+        .1
+        .strip_prefix("\n  <!-- WorkFlow request: ")?
+        .split_once(" -->")
+        .map(|(id, _)| id)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,18 +288,19 @@ impl Turn {
                 let Some(id) = item.id else {
                     return;
                 };
-                if self.last_request.as_deref() == Some(id) {
+                if self.requests.iter().any(|seen| seen == id) {
                     return;
                 }
-                if self.last_request.is_some()
-                    && let Some(at) = timestamp
-                        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
-                        .map(SystemTime::from)
-                        .or_else(|| self.steering.at())
+                if (!self.requests.is_empty() || self.lineage.is_goal)
+                    && let Some(at) =
+                        timestamp.and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
                 {
-                    self.steering = Steering::Reviewing(at);
+                    self.steering = Some(Steering {
+                        at: at.into(),
+                        id: id.to_owned(),
+                    });
                 }
-                self.last_request = Some(id.to_owned());
+                self.requests.push(id.to_owned());
             }
             "McpToolCall"
                 if item.server == Some("codex_app")
@@ -311,14 +317,12 @@ impl Turn {
                     let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !label.is_empty() {
                         self.work_label = Some(label.chars().take(80).collect());
-                        self.steering.resume();
                     }
                 }
             }
             "CommandExecution" | "McpToolCall" | "FileChange" | "SubAgentActivity" => {
                 self.work_label
                     .get_or_insert_with(|| "작업 진행".to_owned());
-                self.steering.resume();
             }
             _ => {}
         }
@@ -340,7 +344,7 @@ impl Turn {
         let mut progress = format!("{completed} / {complete} 완료");
         if self.state == State::Running {
             progress = format!("1개 실행 중 · {progress}");
-            if self.steering.is_reviewing() {
+            if self.steering.is_some() {
                 progress.push_str(" · 추가 요청 검토 중");
             }
         }
@@ -358,7 +362,7 @@ impl Turn {
                     _ if self.state == State::Cancelled => {
                         ("cancelled", "중단", "", "채팅 실행이 중단됐습니다.")
                     }
-                    _ if self.steering.is_reviewing() => (
+                    _ if self.steering.is_some() => (
                         "in_progress",
                         "진행 중",
                         "추가 요청을 확인하고 있습니다.",

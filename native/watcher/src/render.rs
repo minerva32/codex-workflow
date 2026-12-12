@@ -54,18 +54,22 @@ fn escape(text: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
-struct AuthoredOutput {
+struct AuthoredOutput<'a> {
     html: String,
     authored: Option<u128>,
+    responds_to: Option<&'a str>,
 }
 
-impl fmt::Write for AuthoredOutput {
+impl fmt::Write for AuthoredOutput<'_> {
     fn write_str(&mut self, chunk: &str) -> fmt::Result {
         if let Some(authored) = self.authored
             && let Some((head, tail)) = chunk.split_once("<main>")
         {
             self.html.push_str(head);
             write!(self.html, "<main>\n  <!-- WorkFlow plan: {authored} -->")?;
+            if let Some(id) = self.responds_to {
+                write!(self.html, "\n  <!-- WorkFlow request: {id} -->")?;
+            }
             self.html.push_str(tail);
             self.authored = None;
         } else {
@@ -80,11 +84,13 @@ fn assemble(
     main: fmt::Arguments<'_>,
     main_bytes: usize,
     authored: u128,
+    responds_to: Option<&str>,
 ) -> Result<String> {
     let mut parts = template.split("<!-- workflow -->");
     let mut output = AuthoredOutput {
         html: String::with_capacity(template.len() + main_bytes + 64),
         authored: Some(authored),
+        responds_to,
     };
     output.write_str(parts.next().unwrap_or_default())?;
     if let Some(second) = parts.next() {
@@ -261,6 +267,7 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
         ),
         main_bytes,
         authored,
+        plan.responds_to(),
     )
 }
 
@@ -372,6 +379,27 @@ mod tests {
         let no_marker_plain = render(&plan, "<html>Plain</html>", authored)?;
         assert_eq!(no_marker_plain, "<html>Plain</html>");
 
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_a_matching_request_receipt_without_permitting_markup() -> Result<()> {
+        let plan: Plan = serde_json::from_value(json!({
+            "title": "Steer",
+            "responds_to": "receipt_2-Z",
+            "steps": [{"name": "Review", "status": "verifying"}]
+        }))?;
+        let html = render(&plan, "<body><!-- workflow --></body>", 12)?;
+        assert!(
+            html.contains("<!-- WorkFlow plan: 12 -->\n  <!-- WorkFlow request: receipt_2-Z -->")
+        );
+        let unsafe_plan: Plan = serde_json::from_value(json!({
+            "title": "Steer",
+            "responds_to": "x --> <script>",
+            "steps": [{"name": "Review", "status": "verifying"}]
+        }))?;
+        let html = render(&unsafe_plan, "<body><!-- workflow --></body>", 13)?;
+        assert!(!html.contains("WorkFlow request:"));
         Ok(())
     }
 }

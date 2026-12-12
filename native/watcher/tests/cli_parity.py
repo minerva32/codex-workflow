@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import fcntl
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -175,6 +176,47 @@ def http_check(url: str, mobile_url: str | None = None) -> str:
         except HTTPError as error:
             assert error.code == 404
     return html
+
+
+def python_transcript_decoding() -> None:
+    decode = run_path(PYTHON[1])["decode_transcript_event"]
+    record = event("task_started", "한글 🌊\nturn")
+    expected = json.loads(record)
+    text = record.decode("utf-8")
+    with redirect_stderr(StringIO()) as diagnostics:
+        for encoded in (
+            record, b" " + record, b"\xef\xbb\xbf" + record,
+            *(text.encode(encoding) for encoding in (
+                "utf-16", "utf-16-be", "utf-16-le", "utf-32", "utf-32-be", "utf-32-le",
+            )),
+        ):
+            assert decode(encoded) == expected
+
+        escaped = event("task_started", "escaped").replace(b"escaped", b"\\ud800")
+        literal = escaped.replace(b"\\ud800", b"\xed\xa0\x80")
+        assert decode(escaped) == decode(literal) == json.loads(escaped)
+        assert not diagnostics.getvalue()
+
+        malformed = (b'{"', b'{"\n', b'{"}', record.replace(b"turn", b"\xff"))
+        for invalid in malformed:
+            assert decode(invalid) is None
+        warning = "Skipping invalid Codex transcript record.\n"
+        assert diagnostics.getvalue() == warning * len(malformed)
+
+    def previous_diagnostic(line: bytes) -> str:
+        try:
+            json.loads(line)
+        except RecursionError:
+            return warning
+        return ""
+
+    limit = sys.getrecursionlimit()
+    for depth in range(max(1, limit - 20), limit + 1):
+        nested = b'{"deep":' + b"[" * depth + b"0" + b"]" * depth + b"}\n"
+        expected_diagnostic = previous_diagnostic(nested)
+        with redirect_stderr(StringIO()) as diagnostics:
+            assert decode(nested) is None
+        assert diagnostics.getvalue() == expected_diagnostic
 
 
 def python_viewer_request_limits() -> None:
@@ -423,6 +465,7 @@ def main(argv: Sequence[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     options = parser.parse_args(argv)
+    python_transcript_decoding()
     python_viewer_request_limits()
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)

@@ -1070,10 +1070,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     graph.style.zoom = String(zoom);
   }
 
-  function scrollNodesIntoView(revealed) {
+  function scrollNodesIntoView(revealed, measuredBounds) {
     const viewport = graph.parentElement;
     const frame = viewport.getBoundingClientRect();
-    const bounds = measureNodes(revealed);
+    const bounds = measuredBounds ?? measureNodes(revealed);
     const left = bounds.left < frame.left + 8 || bounds.right > frame.left + viewport.clientWidth - 8
       ? viewport.scrollLeft + (bounds.left + bounds.right) / 2 - frame.left - viewport.clientWidth / 2 : viewport.scrollLeft;
     const top = bounds.top < frame.top + 8 || bounds.bottom > frame.top + viewport.clientHeight - 8
@@ -1161,20 +1161,22 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       }
     }
     const canFollow = autoFollowing && (move || target !== selected);
-    const previousZoom = graph.style.zoom;
-    if (canFollow) setGraphZoom(1);
-    const bounds = active.length > 1 ? measureNodes(active) : null;
-    const scale = Number(graph.style.zoom) || 1;
-    const fit = bounds ? Math.min(1, scale * (viewport.clientWidth - 20) / (bounds.right - bounds.left),
-      scale * (viewport.clientHeight - 20) / (bounds.bottom - bounds.top)) : 1;
-    const separated = fit < minimumZoom;
     scheduleActiveStages();
     if (!canFollow) return;
 
+    const previousZoom = graph.style.zoom;
+    setGraphZoom(1);
+    const bounds = active.length > 1 ? measureNodes(active) : null;
+    const fit = bounds ? Math.min(1, (viewport.clientWidth - 20) / (bounds.right - bounds.left),
+      (viewport.clientHeight - 20) / (bounds.bottom - bounds.top)) : 1;
+    const separated = fit < minimumZoom;
     if (!separated && fit < 1) setGraphZoom(fit);
     if (graph.style.zoom !== previousZoom) scheduleEdges();
-    if (selected !== target) selectNode(target);
-    scrollNodesIntoView(active.length && !separated ? active : [target]);
+    const selectionChanged = selected !== target;
+    if (selectionChanged) selectNode(target);
+    const revealed = active.length && !separated ? active : [target];
+    const reusableBounds = !selectionChanged && !separated && !graph.style.zoom ? bounds : undefined;
+    scrollNodesIntoView(revealed, reusableBounds);
   }
 
   function setFollowing(value) {

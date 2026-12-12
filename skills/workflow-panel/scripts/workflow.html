@@ -1285,6 +1285,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const nextSlice = nextMain.slice(liStart, nextLiEnd + 5);
     fragTemplate.innerHTML = nextSlice;
     const li = fragTemplate.content.firstElementChild;
+    li?.remove();
     const update = li?.firstElementChild;
     if (!li || li.tagName !== 'LI' || !update?.classList.contains('node')) return false;
     const id = update.dataset.step;
@@ -1516,6 +1517,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   function parseMainElement(mainHtml) {
     fragTemplate.innerHTML = mainHtml;
     const next = fragTemplate.content.firstElementChild;
+    fragTemplate.content.replaceChildren();
     if (next?.tagName === 'MAIN' && next.querySelector('.graph .node')) return next;
     const page = new DOMParser().parseFromString(mainHtml, 'text/html');
     return page.querySelector('main:has(.graph .node)');

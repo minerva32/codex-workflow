@@ -48,11 +48,7 @@ impl<'a> Store<'a> {
             .authored
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
-        let html = render::render(plan, self.template)?.replacen(
-            "<main>",
-            &format!("<main>\n  <!-- WorkFlow plan: {authored} -->"),
-            1,
-        );
+        let html = render::render(plan, self.template, authored)?;
         write_json(&self.state, plan)?;
         atomic_write(&self.html, html.as_bytes())
     }
@@ -138,4 +134,50 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     temporary.write_all(bytes)?;
     temporary.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn publish_and_revision_embed_parseable_authored_plan_timestamp() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let template = "<!doctype html><html><body><!-- workflow --></body></html>";
+        let mut store = Store::new(dir.path(), template);
+        let mut plan: Plan = serde_json::from_value(json!({
+            "title": "Store Timestamp Parity",
+            "steps": [{"name": "First", "status": "pending", "agent": "alpha"}]
+        }))?;
+        store.publish(&plan)?;
+
+        let initial_nanos = store
+            .authored
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        let initial_html = fs::read_to_string(&store.html)?;
+        let initial_marker = format!("<main>\n  <!-- WorkFlow plan: {initial_nanos} -->");
+        assert_eq!(initial_html.matches(&initial_marker).count(), 1);
+
+        let revised: Plan = serde_json::from_value(json!({
+            "title": "Store Timestamp Parity",
+            "steps": [
+                {"name": "First", "status": "pending", "agent": "alpha"},
+                {"name": "Second", "status": "pending", "after": [1]}
+            ]
+        }))?;
+        store.queue_revision(&revised)?;
+        let expected_revision_nanos = fs::metadata(&store.revision)?
+            .modified()?
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        store.apply_revision(&mut plan)?;
+
+        let updated_html = fs::read_to_string(&store.html)?;
+        let updated_marker = format!("<main>\n  <!-- WorkFlow plan: {expected_revision_nanos} -->");
+        assert_eq!(updated_html.matches(&updated_marker).count(), 1);
+        assert!(updated_html.contains("Second"));
+        Ok(())
+    }
 }

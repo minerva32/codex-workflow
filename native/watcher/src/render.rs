@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -24,41 +23,85 @@ pub(crate) fn template() -> Result<Cow<'static, str>> {
 }
 
 fn escape(text: &str) -> Cow<'_, str> {
-    if !text.contains(['&', '<', '>', '"', '\'']) {
+    let bytes = text.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\''))
+    else {
         return Cow::Borrowed(text);
+    };
+    let mut output = String::with_capacity(text.len() + 8);
+    let mut start = 0;
+    let mut index = first;
+    while index < bytes.len() {
+        let replacement = match bytes[index] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        output.push_str(&text[start..index]);
+        output.push_str(replacement);
+        index += 1;
+        start = index;
     }
-    let mut output = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&#x27;"),
-            _ => output.push(character),
-        }
-    }
+    output.push_str(&text[start..]);
     Cow::Owned(output)
 }
 
-pub(crate) fn render(plan: &Plan, template: &str) -> Result<String> {
+fn assemble(template: &str, main: &str, authored: u128) -> Result<String> {
+    let mut parts = template.split("<!-- workflow -->");
+    let first = parts.next().unwrap_or_default();
+    let mut output = String::with_capacity(template.len() + main.len() + 64);
+    let mut injected = false;
+    let mut push = |chunk: &str| -> Result<()> {
+        if !injected && let Some((head, tail)) = chunk.split_once("<main>") {
+            output.push_str(head);
+            write!(output, "<main>\n  <!-- WorkFlow plan: {authored} -->")?;
+            output.push_str(tail);
+            injected = true;
+        } else {
+            output.push_str(chunk);
+        }
+        Ok(())
+    };
+    push(first)?;
+    for part in parts {
+        push(main)?;
+        push(part)?;
+    }
+    Ok(output)
+}
+
+pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<String> {
     let step_count = plan.steps.len();
-    let completed = plan
-        .steps
-        .iter()
-        .filter(|step| step.status == Status::Completed)
-        .count();
-    let running = plan
-        .steps
-        .iter()
-        .filter(|step| step.status.active())
-        .count();
+    let (mut completed, mut running) = (0usize, 0usize);
+    for step in &plan.steps {
+        if step.status == Status::Completed {
+            completed += 1;
+        } else if step.status.active() {
+            running += 1;
+        }
+    }
     let mut progress = format!("{completed} / {step_count} 완료");
     if running > 0 {
         progress = format!("{running}개 실행 중 · {progress}");
     }
     let mut lanes = Vec::new();
     let mut waves = Vec::with_capacity(step_count);
+    // Stamp each prerequisite with the 1-based step number to deduplicate without per-step HashSets.
+    let mut seen = vec![0usize; step_count];
+    let mut after = String::new();
+    let mut upstream = String::new();
+    let mut relation = String::new();
+    let mut described_by = String::new();
+    let mut state_buf = String::new();
+    let mut label_buf = String::new();
     for (index, step) in plan.steps.iter().enumerate() {
         let number = index + 1;
         let wave = step
@@ -72,42 +115,40 @@ pub(crate) fn render(plan: &Plan, template: &str) -> Result<String> {
             lanes.push(String::new());
         }
 
-        let mut seen = HashSet::new();
-        let dependencies: Vec<_> = step
-            .after()
-            .iter()
-            .copied()
-            .filter(|n| seen.insert(*n))
-            .collect();
-        let after = dependencies
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let upstream = dependencies
-            .iter()
-            .map(|&n| escape(&plan.steps[n - 1].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let (relation, described_by) = if upstream.is_empty() {
-            (String::new(), String::new())
-        } else {
-            (
-                format!(
-                    r#"<span id="after-{number}" class="sr-only">선행 작업: {upstream}</span>"#
-                ),
-                format!(r#" aria-describedby="after-{number}""#),
-            )
-        };
+        after.clear();
+        upstream.clear();
+        for &dep in step.after() {
+            if seen[dep - 1] == number {
+                continue;
+            }
+            seen[dep - 1] = number;
+            if !after.is_empty() {
+                after.push(' ');
+                upstream.push_str(", ");
+            }
+            write!(after, "{dep}")?;
+            upstream.push_str(&escape(&plan.steps[dep - 1].name));
+        }
+        relation.clear();
+        described_by.clear();
+        if !upstream.is_empty() {
+            write!(
+                relation,
+                r#"<span id="after-{number}" class="sr-only">선행 작업: {upstream}</span>"#
+            )?;
+            write!(described_by, r#" aria-describedby="after-{number}""#)?;
+        }
 
         let status = step.status;
         let attempt = step.attempt();
-        let prefix = if attempt.get() > 1 && (status.active() || status == Status::Pending) {
-            "재작업 · "
+        let state = if attempt.get() > 1 && (status.active() || status == Status::Pending) {
+            state_buf.clear();
+            state_buf.push_str("재작업 · ");
+            state_buf.push_str(status.label());
+            state_buf.as_str()
         } else {
-            ""
+            status.label()
         };
-        let state = format!("{prefix}{}", status.label());
         let nickname = step.assignee.as_deref().unwrap_or_default();
         let task = step
             .assignee_task
@@ -115,11 +156,23 @@ pub(crate) fn render(plan: &Plan, template: &str) -> Result<String> {
             .filter(|name| !name.is_empty())
             .unwrap_or(nickname);
         let label = if !nickname.is_empty() && nickname != task {
-            Cow::Owned(format!("{task} ({nickname})"))
+            label_buf.clear();
+            label_buf.push_str(task);
+            label_buf.push_str(" (");
+            label_buf.push_str(nickname);
+            label_buf.push(')');
+            label_buf.as_str()
         } else {
-            Cow::Borrowed(task)
+            task
         };
-        let history = serde_json::to_string(step.history.as_deref().unwrap_or_default())?;
+        let history_json;
+        let history = match step.history.as_deref() {
+            Some(entries) if !entries.is_empty() => {
+                history_json = serde_json::to_string(entries)?;
+                escape(&history_json)
+            }
+            _ => Cow::Borrowed("[]"),
+        };
         write!(
             lanes[wave],
             include_str!("markup/node.html"),
@@ -130,19 +183,19 @@ pub(crate) fn render(plan: &Plan, template: &str) -> Result<String> {
             detail = escape(step.detail.as_deref().unwrap_or_default()),
             progress_text = escape(step.progress.as_deref().unwrap_or_default()),
             result_text = escape(step.result.as_deref().unwrap_or_default()),
-            history = escape(&history),
+            history = history,
             described_by = described_by,
             name = escape(&step.name),
             state = state,
             status = status.class(),
-            assignee_label = escape(&label),
+            assignee_label = escape(label),
             assignee_task = escape(task),
             relation = relation,
         )?;
     }
 
     let lane_count = lanes.len();
-    let mut rows = String::new();
+    let mut rows = String::with_capacity(lanes.iter().map(|nodes| nodes.len() + 96).sum());
     for (index, nodes) in lanes.iter().enumerate() {
         let wave = index + 1;
         write!(
@@ -163,5 +216,106 @@ pub(crate) fn render(plan: &Plan, template: &str) -> Result<String> {
         progress = progress,
         rows = rows,
     );
-    Ok(template.replace("<!-- workflow -->", &main))
+    assemble(template, &main, authored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_plan() -> Result<Plan> {
+        let plan: Plan = serde_json::from_value(json!({
+            "title": "검증 <&> \"계획\" '단위'",
+            "steps": [
+                {
+                    "name": "",
+                    "status": "completed",
+                    "assignee": "Alpha <1>",
+                    "assignee_task": "alpha_task",
+                    "detail": "a & b",
+                    "result": "\"ok\""
+                },
+                {
+                    "name": "두번째 <&> '단계'",
+                    "status": "in_progress",
+                    "after": [1, 1],
+                    "attempt": 2,
+                    "assignee": "Beta",
+                    "assignee_task": "beta_task",
+                    "progress": "진행 <50%>",
+                    "history": [{
+                        "attempt": 1,
+                        "state": "실패",
+                        "assignee": "Alpha <1>",
+                        "assignee_task": "alpha_task",
+                        "summary": "오류 <&> \"재시도\""
+                    }]
+                },
+                {
+                    "name": "마무리",
+                    "status": "pending",
+                    "after": [2, 1, 2],
+                    "history": []
+                }
+            ]
+        }))?;
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    #[test]
+    fn injects_plan_timestamp_and_escapes_identically_on_default_and_custom_templates() -> Result<()>
+    {
+        let plan = sample_plan()?;
+        let authored = 1_765_512_345_678_901_234u128;
+        let comment = format!("<main>\n  <!-- WorkFlow plan: {authored} -->");
+
+        let default_html = render(&plan, TEMPLATE, authored)?;
+        assert_eq!(default_html.matches(&comment).count(), 1);
+        assert!(default_html.contains("data-after=\"1\""));
+        assert!(default_html.contains("data-after=\"2 1\""));
+        assert!(default_html.contains("data-history=\"[]\""));
+        assert!(default_html.contains("재작업 · 진행 중"));
+        assert!(default_html.contains("beta_task (Beta)"));
+        assert!(default_html.contains("선행 작업: 두번째 &lt;&amp;&gt; &#x27;단계&#x27;, "));
+        // Step 2 depends only on step 1 whose name is empty, so no sr-only relation is emitted.
+        assert!(!default_html.contains("id=\"after-2\""));
+        assert!(default_html.contains("id=\"after-3\""));
+
+        let custom_before = render(
+            &plan,
+            "<html><body><main>Lead</main><!-- workflow --></body></html>",
+            authored,
+        )?;
+        assert!(custom_before.starts_with(&format!("<html><body>{comment}Lead</main>\n<main>\n")));
+        assert_eq!(custom_before.matches(&comment).count(), 1);
+
+        let custom_after = render(
+            &plan,
+            "<html><body><!-- workflow --><main>Trail</main></body></html>",
+            authored,
+        )?;
+        assert_eq!(custom_after.matches(&comment).count(), 1);
+        assert!(custom_after.ends_with("<main>Trail</main></body></html>"));
+
+        let custom_two = render(
+            &plan,
+            "<div><!-- workflow --></div><div><!-- workflow --></div>",
+            authored,
+        )?;
+        assert_eq!(custom_two.matches(&comment).count(), 1);
+        assert_eq!(custom_two.matches("<main>").count(), 2);
+
+        let no_marker_with_main = render(&plan, "<html><main>Static</main></html>", authored)?;
+        assert_eq!(
+            no_marker_with_main,
+            format!("<html>{comment}Static</main></html>")
+        );
+
+        let no_marker_plain = render(&plan, "<html>Plain</html>", authored)?;
+        assert_eq!(no_marker_plain, "<html>Plain</html>");
+
+        Ok(())
+    }
 }

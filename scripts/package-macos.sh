@@ -12,15 +12,13 @@ git diff --quiet HEAD
 version=$(node -p 'require("./workflow-dag/.codex-plugin/plugin.json").version')
 release="codex-workflow-v$version"
 archive="$release-macos-arm64.tar.gz"
-scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
 npm run build
-git archive --format=tar --prefix="$release/" --output="$scratch/source.tar" HEAD -- \
+git -c tar.umask=0022 -c 'tar.tar.gz.command=git archive gzip' archive \
+  --format=tar.gz --output="$output/$archive" \
+  --prefix="$release/workflow-dag/dist/" \
+  --add-file=workflow-dag/dist/workflow \
+  --add-file=workflow-dag/dist/workflow-mcp \
+  --add-file=workflow-dag/dist/panel.js \
+  --prefix="$release/" HEAD -- \
   .agents README.md CHANGELOG.md CONTRIBUTING.md docs skills workflow-dag
-tar -xf "$scratch/source.tar" -C "$scratch"
-payload="$scratch/$release/workflow-dag/dist"
-mkdir -p "$payload"
-install -m 755 workflow-dag/dist/workflow workflow-dag/dist/workflow-mcp "$payload/"
-install -m 644 workflow-dag/dist/panel.js "$payload/"
-COPYFILE_DISABLE=1 tar -czf "$output/$archive" -C "$scratch" "$release"
 (cd "$output" && shasum -a 256 "$archive" > SHA256SUMS)

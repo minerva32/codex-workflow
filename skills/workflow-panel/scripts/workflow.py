@@ -348,13 +348,17 @@ def arm_transcript(file):
     return turn
 
 
-def settle_joins(steps):
-    for join in (step for step in steps if step.get("agent_join")):
-        prerequisites = [steps[index - 1]["status"] for index in join["after"]]
-        if all(status in TERMINAL for status in prerequisites):
-            join["status"] = "completed" if all(status == "completed" for status in prerequisites) else "blocked"
-        else:
-            join["status"] = "pending"
+def settle_joins(joins):
+    for join, prerequisites in joins:
+        status = "completed"
+        for prerequisite in prerequisites:
+            upstream = prerequisite["status"]
+            if upstream not in TERMINAL:
+                status = "pending"
+                break
+            if upstream != "completed":
+                status = "blocked"
+        join["status"] = status
 
 
 def agent_nickname(child, transcript, sessions):
@@ -378,14 +382,16 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
     seen_children = set()
     started_tasks = set()
     terminal_events = {}
+    report_paths = {}
     report_cache = {}
     nickname_retry = {}
     stages = {id(step): step for step in workers.values()}
+    joins = [(step, [steps[index - 1] for index in step["after"]])
+             for step in steps if step.get("agent_join")]
 
     def read_report(child):
-        try:
-            path = reports / f"{UUID(child)}.json"
-        except ValueError:
+        path = report_paths.get(child)
+        if path is None:
             return {}
         try:
             stamp = path.stat().st_mtime_ns
@@ -435,7 +441,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
                     step[field] = value
                     changed = True
         if changed:
-            settle_joins(steps)
+            settle_joins(joins)
             publish()
 
     deadline = monotonic() + 900
@@ -484,6 +490,8 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             if previous := accepted_threads.get(key):
                 refresh_terminal(step, previous)
                 terminal_events.pop(previous, None)
+                report_paths.pop(previous, None)
+                report_cache.pop(previous, None)
             if step["status"] in TERMINAL:
                 remember_attempt(step, step)
                 step["attempt"] = step.get("attempt", 1) + 1
@@ -492,6 +500,10 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
                 step.pop("result", None)
             seen_children.add(child)
             accepted_threads[key] = child
+            try:
+                report_paths[child] = reports / f"{UUID(child)}.json"
+            except ValueError:
+                pass
             nickname = agent_nickname(child, transcript, sessions)
             step["assignee_task"] = agent.rsplit("/", 1)[-1]
             started_tasks.add(step["assignee_task"])
@@ -510,7 +522,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             status = step["status"]
         retry_deadline = None
         step["status"] = status
-        settle_joins(steps)
+        settle_joins(joins)
         publish()
         print(json.dumps({"agent": agent, "status": status, "timestamp": event.get("timestamp")}), flush=True)
     if all(step["status"] in TERMINAL for step in stages.values()):
@@ -519,7 +531,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
         if step["status"] not in TERMINAL:
             step["status"] = "blocked"
             step["detail"] = "추적이 종료되어 완료 상태를 확인하지 못했습니다."
-    settle_joins(steps)
+    settle_joins(joins)
     publish()
     raise RuntimeError("The turn ended or monitoring expired before all tracked agents reported a terminal event.")
 

@@ -185,6 +185,12 @@ impl Rule {
                             .iter()
                             .enumerate()
                             .map(|(index, value)| {
+                                if value
+                                    .as_u64()
+                                    .is_some_and(|n| (1..=MAX_SAFE_INTEGER).contains(&n))
+                                {
+                                    return value.clone();
+                                }
                                 POSITIVE.check(Some(value), &format!("{path}.{index}"), issues)
                             })
                             .collect(),

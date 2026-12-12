@@ -153,6 +153,56 @@ fn delivers_atomic_updates_to_concurrent_reads_and_keeps_released_presence_remov
 }
 
 #[test]
+fn reads_first_exact_main_and_applies_the_limit_after_lossy_decoding() {
+    let mut client = Client::start();
+    let opened = client.open(URL);
+    let args = observe(&opened["_meta"]["run"], None);
+    let snapshot = client.directory.join("workflow.html");
+    let read = |client: &mut Client| client.tool("read_workflow_snapshot", args.clone());
+
+    fs::write(
+        &snapshot,
+        [
+            b"</main><main id='ignored'>\xf0\x90\x80<main>\x80".as_slice(),
+            "한<main>".as_bytes(),
+            b"\xf0\x90\x80</main>\x80</main><main>later</main>",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert_eq!(
+        read(&mut client),
+        json!({"content": [], "structuredContent": {
+            "main": "<main>�한<main>�</main>",
+            "version": "f5832dea92f485fe7f6e7803105aff834940e872db87ef43080008eaa4a6f0f3"
+        }})
+    );
+
+    let mut html = b"<main>".to_vec();
+    html.resize(1024 * 1024 - "�</main>".len(), b'x');
+    html.extend_from_slice(b"\xff</main>");
+    fs::write(&snapshot, &html).unwrap();
+    let exact = read(&mut client);
+    assert_eq!(
+        exact["structuredContent"]["main"].as_str().unwrap().len(),
+        1024 * 1024
+    );
+    assert_eq!(
+        exact["structuredContent"]["version"],
+        "271d62192be05f6f449e40b640520d6211e332fcac4739820918eee8bca2e95b"
+    );
+
+    html.insert(b"<main>".len(), b'x');
+    fs::write(&snapshot, &html).unwrap();
+    assert_eq!(
+        read(&mut client),
+        json!({
+            "content": [{"type": "text", "text": "Invalid workflow snapshot."}], "isError": true
+        })
+    );
+}
+
+#[test]
 fn leaves_empty_presence_untouched_and_repairs_changed_markers() {
     let mut client = Client::start();
     let opened = client.open(URL);

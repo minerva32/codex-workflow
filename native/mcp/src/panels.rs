@@ -262,20 +262,31 @@ fn read_viewer(path: &Path, run: &Run) -> io::Result<Value> {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "literal snapshot delimiters are valid patterns"
+)]
 fn read_main(path: &Path) -> io::Result<(String, SystemTime)> {
+    use regex::bytes::Regex;
+    use std::sync::LazyLock;
+
+    static TAGS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        ["<main>", "</main>"].map(|tag| Regex::new(tag).expect("valid snapshot tag pattern"))
+    });
     let mut file = fs::File::open(path.join("workflow.html"))?;
     let modified = file.metadata()?.modified()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let html = String::from_utf8_lossy(&bytes);
-    let main = html
-        .find("<main>")
-        .and_then(|start| html.get(start..))
-        .and_then(|tail| {
-            tail.find("</main>")
-                .and_then(|end| tail.get(..end + "</main>".len()))
+    // The ASCII delimiters isolate the body's decoding from malformed bytes in the wrapper.
+    let [open, close] = &*TAGS;
+    let main = open
+        .find(&bytes)
+        .and_then(|start| {
+            let tail = &bytes[start.start()..];
+            close.find(tail).map(|end| &tail[..end.end()])
         })
+        .map(String::from_utf8_lossy)
         .filter(|main| main.len() <= 1024 * 1024)
         .ok_or_else(|| io::Error::other("Invalid workflow snapshot."))?;
-    Ok((main.to_owned(), modified))
+    Ok((main.into_owned(), modified))
 }

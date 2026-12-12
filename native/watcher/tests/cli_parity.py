@@ -235,7 +235,13 @@ def native_viewer_response_framing(binary: Path, directory: Path) -> None:
             with urlopen(url, timeout=2) as response:
                 assert response.headers["Content-Length"] == str(threshold - 1)
                 assert response.headers["Transfer-Encoding"] is None
+                assert response.headers["Cache-Control"] == "no-store"
                 assert response.read() == b"a" * (threshold - 1)
+            with urlopen(Request(f"{url}?mobile=1", method="HEAD"), timeout=2) as response:
+                assert response.status == 200
+                assert response.headers["Content-Length"] == str(threshold - 1)
+                assert response.headers["Cache-Control"] == "no-store"
+                assert response.read() == b""
             with urlopen(Request(url, headers={"TE": "chunked"}), timeout=2) as response:
                 assert response.headers["Transfer-Encoding"] == "chunked"
                 assert response.headers["Content-Length"] is None
@@ -248,13 +254,23 @@ def native_viewer_response_framing(binary: Path, directory: Path) -> None:
                 assert response.headers["Transfer-Encoding"] == "chunked"
                 assert response.headers["Content-Length"] is None
                 assert response.read() == b"b" * threshold
-            try:
-                with urlopen(Request(url, method="HEAD"), timeout=2):
-                    raise AssertionError("The native viewer accepted HEAD")
-            except HTTPError as error:
-                assert error.code == 404
-                assert error.headers["Content-Length"] == "0"
-                assert error.read() == b""
+            with urlopen(Request(url, method="HEAD"), timeout=2) as response:
+                assert response.headers["Transfer-Encoding"] == "chunked"
+                assert response.headers["Content-Length"] is None
+                assert response.read() == b""
+            snapshot.unlink()
+            for target, host, status in [
+                (f"{url}/missing", {}, 404),
+                (url, {"Host": "example.com"}, 404),
+                (url, {}, 500),
+            ]:
+                try:
+                    with urlopen(Request(target, headers=host, method="HEAD"), timeout=2):
+                        raise AssertionError("The native viewer accepted an invalid HEAD request")
+                except HTTPError as error:
+                    assert error.code == status
+                    assert error.headers["Content-Length"] == "0"
+                    assert error.read() == b""
         finally:
             process.terminate()
 

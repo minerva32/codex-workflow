@@ -4,6 +4,10 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ## Unreleased
 
+### Shared
+
+- Reuse unchanged legacy snapshots and trim the native and fallback MCP packages.
+
 ### Desktop
 
 - Show a live Tasks checklist beneath the graph. In wide views, stage details and Tasks sit side by side below the full-width DAG. Completed tasks gain a muted strike-through.

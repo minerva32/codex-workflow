@@ -5,7 +5,8 @@
   "scripts": {
     "build": "sh scripts/build-native.sh",
     "build:panel": "esbuild src/panel.js --bundle --platform=browser --target=chrome130 --format=iife --minify --outfile=workflow-dag/dist/panel.js",
-    "build:legacy": "npm run build:panel && esbuild src/server.js --bundle --platform=node --target=node22 --format=esm --outfile=workflow-dag/dist/server.mjs"
+    "build:legacy": "npm run build:panel && npm run build:legacy-server",
+    "build:legacy-server": "esbuild src/server.js --bundle --platform=node --target=node22 --format=esm --minify --keep-names --outfile=workflow-dag/dist/server.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "2.0.4",

@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write as _};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -103,20 +103,29 @@ fn is_reachable(url: &str) -> bool {
         return false;
     };
     let timeout = Duration::from_secs(1);
-    let connect = || -> std::io::Result<bool> {
+    let probe = |method| -> std::io::Result<Option<u16>> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         write!(
             stream,
-            "GET /{route}{MOBILE_QUERY} HTTP/1.0\r\nHost: {address}\r\n\r\n"
+            "{method} /{route}{MOBILE_QUERY} HTTP/1.0\r\nHost: {address}\r\n\r\n"
         )?;
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line)?;
-        Ok(line.split_ascii_whitespace().nth(1) == Some("200"))
+        let mut status = line.split_ascii_whitespace();
+        Ok(match (status.next(), status.next()) {
+            (Some("HTTP/1.0" | "HTTP/1.1"), Some(code)) if code.len() == 3 => code.parse().ok(),
+            _ => None,
+        })
     };
-    matches!(connect(), Ok(true))
+    match probe("HEAD") {
+        Ok(Some(200)) => true,
+        // Older native viewers return 404 for HEAD. Python viewers return 501.
+        Ok(Some(404 | 501)) => matches!(probe("GET"), Ok(Some(200))),
+        _ => false,
+    }
 }
 
 pub(crate) fn serve(path: &Path) -> Result<()> {
@@ -152,18 +161,39 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
             .headers()
             .iter()
             .find(|header| header.field.equiv("Host"));
-        let response = if request.method() == &Method::Get
+        let response = if matches!(request.method(), Method::Get | Method::Head)
             && matches_route(request.url(), &route)
             && request_host.is_some_and(|header| {
                 let value = header.value.as_str();
                 value == host || value == mobile_host
             }) {
-            match fs::read(path) {
-                Ok(data) => headers
+            let response = if request.method() == &Method::Head {
+                fs::metadata(path).and_then(|metadata| {
+                    if !metadata.is_file() {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    let metadata = fs::File::open(path)?.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    let length = usize::try_from(metadata.len()).ok();
+                    Ok(Response::new(
+                        200.into(),
+                        Vec::new(),
+                        Cursor::new(Vec::new()),
+                        length,
+                        None,
+                    ))
+                })
+            } else {
+                fs::read(path).map(Response::from_data)
+            };
+            match response {
+                Ok(response) => headers
                     .iter()
                     .flatten()
                     .cloned()
-                    .fold(Response::from_data(data), Response::with_header)
+                    .fold(response, Response::with_header)
                     .with_chunked_threshold(512 * 1024),
                 Err(_) => Response::from_data(Vec::new()).with_status_code(500),
             }

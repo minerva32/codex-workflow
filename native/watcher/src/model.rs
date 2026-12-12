@@ -232,15 +232,16 @@ impl Plan {
         Ok(())
     }
 
-    pub(crate) fn keep_tracked_state(&mut self, previous: &Self) {
-        for (step, old) in self.steps.iter_mut().zip(&previous.steps) {
+    pub(crate) fn keep_tracked_state(&mut self, previous: &mut Self) {
+        for (step, old) in self.steps.iter_mut().zip(&mut previous.steps) {
             if old.agent.is_some() {
                 step.status = old.status;
+                // History restoration sees the same attempt and the live assignee on the new step.
                 step.attempt = old.attempt;
-                step.assignee.clone_from(&old.assignee);
-                step.assignee_task.clone_from(&old.assignee_task);
-                step.progress.clone_from(&old.progress);
-                step.result.clone_from(&old.result);
+                step.assignee = old.assignee.take();
+                step.assignee_task = old.assignee_task.take();
+                step.progress = old.progress.take();
+                step.result = old.result.take();
             }
         }
     }

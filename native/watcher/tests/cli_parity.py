@@ -222,6 +222,43 @@ def python_viewer_request_limits() -> None:
                 server.process_request_thread(conn, client)
 
 
+def native_viewer_response_framing(binary: Path, directory: Path) -> None:
+    snapshot = directory / "snapshot.html"
+    threshold = 512 * 1024
+    snapshot.write_bytes(b"a" * (threshold - 1))
+    with subprocess.Popen(
+        [binary, "--serve", snapshot], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    ) as process:
+        try:
+            assert process.stdout is not None
+            url = read_line(process.stdout)["url"]
+            with urlopen(url, timeout=2) as response:
+                assert response.headers["Content-Length"] == str(threshold - 1)
+                assert response.headers["Transfer-Encoding"] is None
+                assert response.read() == b"a" * (threshold - 1)
+            with urlopen(Request(url, headers={"TE": "chunked"}), timeout=2) as response:
+                assert response.headers["Transfer-Encoding"] == "chunked"
+                assert response.headers["Content-Length"] is None
+                assert response.read() == b"a" * (threshold - 1)
+
+            updated = directory / "updated.html"
+            updated.write_bytes(b"b" * threshold)
+            updated.replace(snapshot)
+            with urlopen(url, timeout=2) as response:
+                assert response.headers["Transfer-Encoding"] == "chunked"
+                assert response.headers["Content-Length"] is None
+                assert response.read() == b"b" * threshold
+            try:
+                with urlopen(Request(url, method="HEAD"), timeout=2):
+                    raise AssertionError("The native viewer accepted HEAD")
+            except HTTPError as error:
+                assert error.code == 404
+                assert error.headers["Content-Length"] == "0"
+                assert error.read() == b""
+        finally:
+            process.terminate()
+
+
 def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
     partial = activity("started", "alpha", CHILD)
     fixture.append(event("task_started"), activity("started", "retry", RETRY), partial[:-5])
@@ -373,6 +410,7 @@ def main(argv: Sequence[str]) -> None:
     python_viewer_request_limits()
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
+        native_viewer_response_framing(options.binary.resolve(), base)
         python = exercise(Fixture(base / "python", PYTHON), rust=False)
         rust = exercise(Fixture(base / "rust", (str(options.binary.resolve()),)), rust=True)
         assert rust == python, "Python and Rust emitted different snapshots or node data"

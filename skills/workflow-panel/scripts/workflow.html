@@ -161,6 +161,19 @@
     @container (max-width: 23rem) { .node-name { -webkit-line-clamp: 3; } }
     .node:hover { border-color: var(--edge); }
     .node:focus-visible, .graph-tools button:focus-visible, .attempt-history summary:focus-visible, .viewport:focus-visible, .active-stages:focus-visible, .steering-status:focus-visible, .prereq-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .card-motion-ghost {
+      position: absolute; z-index: 3; pointer-events: none; box-sizing: border-box;
+      border: 1.5px solid var(--accent); border-radius: .55rem;
+      background: color-mix(in srgb, var(--card) 78%, transparent);
+    }
+    .card-motion-ghost::before, .card-motion-ghost::after {
+      content: ''; position: absolute; inset-inline-start: .7rem;
+      block-size: 2px; border-radius: 1px; background: var(--accent); opacity: .48;
+    }
+    .card-motion-ghost::before { inset-block-start: 35%; inline-size: 38%; }
+    .card-motion-ghost::after { inset-block-start: 60%; inline-size: 22%; opacity: .25; }
+    .card-motion-ghost[data-card-motion="retry"] { background: transparent; }
+    .card-motion-ghost[data-card-motion="retry"]::before, .card-motion-ghost[data-card-motion="retry"]::after { display: none; }
     .node:is(.in_progress, .verifying) { border-color: var(--accent); background: color-mix(in srgb, var(--selection) 48%, var(--card)); }
     .node[aria-pressed="true"] { border-color: var(--accent); background: var(--selection); }
     .node[data-steering-highlight] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 36%, transparent); }
@@ -1352,15 +1365,139 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     settleStatusMotion();
   }
 
-  function revealNodes() {
-    if (!motionEnabled()) return;
-    const waveDelay = wave => Math.min(Number(wave), 6) * 145;
-    for (const node of nodes.values()) {
-      node.animate([
-        {opacity: .38, transform: 'translateX(-4px)'},
-        {opacity: 1, transform: 'none'},
-      ], {duration: 320, delay: waveDelay(node.dataset.wave), easing: 'cubic-bezier(.16,1,.3,1)', fill: 'backwards'});
+  const nodeEntryId = 'workflow-node-entry';
+  const cardMotions = new Set();
+
+  function animateCardPart(target, id, frames, timing, removeOnEnd = false) {
+    const animation = target.animate(frames, timing);
+    animation.id = id;
+    cardMotions.add(animation);
+    const cleanup = () => {
+      cardMotions.delete(animation);
+      if (removeOnEnd) target.remove();
+    };
+    animation.finished.then(cleanup, cleanup);
+    return animation;
+  }
+
+  function cancelCardMotions(ghostsOnly = false) {
+    for (const animation of cardMotions) {
+      if (!ghostsOnly || animation.effect.target?.classList.contains('card-motion-ghost')) animation.cancel();
     }
+  }
+
+  function playCardGhost(node, target, source, graphBox, zoom, delay, retry = false) {
+    const ghost = document.createElement('div');
+    ghost.className = 'card-motion-ghost';
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.dataset.cardMotion = retry ? 'retry' : 'entry';
+    ghost.dataset.step = node.dataset.step;
+    if (source) ghost.dataset.source = source.node.dataset.step;
+    Object.assign(ghost.style, {
+      left: `${(target.left - graphBox.left) / zoom}px`,
+      top: `${(target.top - graphBox.top) / zoom}px`,
+      width: `${target.width / zoom}px`,
+      height: `${target.height / zoom}px`,
+    });
+    graph.append(ghost);
+    const origin = source?.box;
+    const originTransform = origin
+      ? `translate(${(origin.left + origin.width / 2 - target.left - target.width / 2) / zoom}px, ${(origin.top + origin.height / 2 - target.top - target.height / 2) / zoom}px) scale(${origin.width / target.width}, ${origin.height / target.height})`
+      : 'translateY(7px) scale(.94)';
+    const frames = retry
+      ? [{opacity: .7, transform: 'scale(.985)'}, {opacity: .48, offset: .38}, {opacity: 0, transform: 'scale(1.055)'}]
+      : [{opacity: 0, transform: originTransform}, {opacity: .62, transform: originTransform, offset: .16},
+         {opacity: .48, transform: 'translate(0, 0) scale(1.01)', offset: .8}, {opacity: 0, transform: 'scale(1.015)'}];
+    animateCardPart(ghost, retry ? 'workflow-card-retry' : 'workflow-card-travel', frames, {
+      duration: retry ? 430 : 580,
+      delay,
+      easing: 'cubic-bezier(.22, .75, .24, 1)',
+      fill: 'backwards',
+    }, true);
+  }
+
+  function matchEntryCards(incoming, previousNodes) {
+    const matches = new Map();
+    if (!previousNodes) return matches;
+    const previousByName = new Map();
+    const incomingNames = new Set();
+    const duplicates = new Set();
+    for (const previous of previousNodes.values()) {
+      const name = previous.querySelector('.node-name').textContent;
+      previousByName.set(name, previousByName.has(name) ? null : previous);
+    }
+    for (const [id, node] of incoming) {
+      const name = node.querySelector('.node-name').textContent;
+      if (incomingNames.has(name)) duplicates.add(name);
+      incomingNames.add(name);
+      const previous = previousNodes.get(id);
+      if (previous?.querySelector('.node-name').textContent === name) matches.set(id, previous);
+    }
+    for (const [id, node] of incoming) {
+      const name = node.querySelector('.node-name').textContent;
+      const previous = previousByName.get(name);
+      if (!matches.has(id) && previous && !duplicates.has(name)) matches.set(id, previous);
+    }
+    return matches;
+  }
+
+  function revealNodes(previousNodes = new Map()) {
+    if (!motionEnabled()) return;
+    const added = [...nodes.values()].filter(node => !previousNodes.has(node.dataset.step));
+    if (!added.length) return;
+
+    const graphBox = graph.getBoundingClientRect();
+    const frame = graph.parentElement.getBoundingClientRect();
+    const zoom = Number(graph.style.zoom) || 1;
+    const visible = box => box.right >= frame.left - 24 && box.left <= frame.right + 24
+      && box.bottom >= frame.top - 24 && box.top <= frame.bottom + 24;
+    const boxes = new Map();
+    const boxFor = node => {
+      if (!boxes.has(node)) boxes.set(node, node.getBoundingClientRect());
+      return boxes.get(node);
+    };
+    const entries = [];
+    const waveOrder = new Map();
+    for (const node of added) {
+      const target = boxFor(node);
+      if (!target.width || !target.height || !visible(target)) continue;
+      let source;
+      for (const id of dependencies(node)) {
+        const candidate = nodes.get(id);
+        if (!candidate || Number(candidate.dataset.wave) >= Number(node.dataset.wave)) continue;
+        const box = boxFor(candidate);
+        if (!box.width || !box.height || !visible(box)) continue;
+        const rank = Number(candidate.dataset.wave);
+        const distance = Math.abs(box.top + box.height / 2 - target.top - target.height / 2);
+        if (!source || rank > source.rank || rank === source.rank && distance < source.distance) {
+          source = {node: candidate, box, rank, distance};
+        }
+      }
+      const wave = Number(node.dataset.wave);
+      const order = waveOrder.get(wave) ?? 0;
+      waveOrder.set(wave, order + 1);
+      entries.push({node, target, source, wave, order});
+      if (entries.length === 36) break;
+    }
+    const firstWave = entries[0]?.wave ?? 0;
+    for (const [index, {node, target, source, wave, order}] of entries.entries()) {
+      const delay = Math.min(wave - firstWave, 5) * 90 + Math.min(order, 4) * 25;
+      if (index < 12) playCardGhost(node, target, source, graphBox, zoom, delay);
+      animateCardPart(node, nodeEntryId, [
+        {opacity: 0}, {opacity: .54, offset: .65}, {opacity: 1},
+      ], {duration: 380, delay: delay + (source && index < 12 ? 120 : 0),
+        easing: 'cubic-bezier(.22, .75, .24, 1)', fill: 'backwards'});
+    }
+  }
+
+  function revealRetry(node) {
+    if (!motionEnabled()) return;
+    const target = node.getBoundingClientRect();
+    const frame = graph.parentElement.getBoundingClientRect();
+    if (!target.width || !target.height) return;
+    const offscreen = target.right < frame.left || target.left > frame.right
+      || target.bottom < frame.top || target.top > frame.bottom;
+    playCardGhost(node, target, null, graph.getBoundingClientRect(), Number(graph.style.zoom) || 1, offscreen ? 160 : 0, true);
   }
 
   function measureNodes(revealed) {
@@ -1535,6 +1672,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     for (const part of graph.querySelectorAll('.tip, .flow')) {
       for (const animation of part.getAnimations()) motionPaused ? animation.pause() : animation.play();
     }
+    if (!motionEnabled()) cancelCardMotions();
     taskList?.classList.toggle('paused', !motionEnabled());
     settleStatusMotion();
   }
@@ -1572,7 +1710,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
     if (info.srEl && nextParts.srEl) setText(info.srEl, nextParts.srEl.textContent);
     if (stateChanged || nameChanged || stateTextChanged) syncTaskButton(info);
-    if (stateChanged && motionEnabled()) {
+    if (stateChanged && !restarted && motionEnabled()) {
       node.animate([{boxShadow: '0 0 0 2px var(--accent)'}, {boxShadow: '0 0 0 0px transparent'}], {duration: 360, easing: 'ease-out'});
     }
     const activeNameChanged = nameChanged && isActive(node);
@@ -1641,6 +1779,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (delta.inspectorChanged) updateInspector(false, delta.nameChanged);
     if (delta.stateChanged || delta.attemptChanged) {
       followCurrentWork(delta.restarted ? info.node : undefined);
+      if (delta.restarted) revealRetry(info.node);
       scheduleEdges();
     } else if (delta.activeNameChanged) {
       followCurrentWork(undefined, false);
@@ -1690,6 +1829,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         }
         if (isRestart(previous, node)) restarted = node;
       }
+      const previousCards = matchEntryCards(incoming, previousNodes);
+      for (const [id, previous] of previousCards) {
+        const entry = previous.getAnimations().find(animation => animation.id === nodeEntryId);
+        if (entry) entry.effect.target = incoming.get(id);
+      }
+      cancelCardMotions(true);
       main.replaceWith(next);
       main = next;
       mount(sameTurn ? selectedStep : undefined, sameTurn ? edges : undefined, previousNodes);
@@ -1716,6 +1861,8 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       syncMotionControl();
       followCurrentWork(restarted, shouldFollow);
       drawEdges(previousNodes);
+      revealNodes(previousCards);
+      if (restarted) revealRetry(restarted);
       if (emphasizedEdgeKey && !edges.has(emphasizedEdgeKey)) emphasizedEdgeKey = undefined;
       return;
     }
@@ -1747,6 +1894,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (inspectorChanged || steeringChanged) updateInspector(false, namesChanged);
     if (statusesChanged || attemptsChanged) followCurrentWork(restarted);
     else if (activeNameChanged) followCurrentWork(undefined, false);
+    if (restarted) revealRetry(restarted);
     if (statusesChanged || attemptsChanged) scheduleEdges();
   }
 
@@ -1891,6 +2039,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   revealNodes();
   window.addEventListener('resize', scheduleFollowCurrentWork);
   reduceMotion.addEventListener('change', () => {
+    if (reduceMotion.matches) cancelCardMotions();
     if (reduceMotion.matches) for (const animation of document.getAnimations()) animation.cancel();
     taskList?.classList.toggle('paused', !motionEnabled());
     graph.querySelectorAll('.flow').forEach(dash => dash.remove());
@@ -1918,6 +2067,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     return page.querySelector('main:has(.graph .node)');
   }
 
+  signal?.addEventListener('abort', () => cancelCardMotions(), {once: true});
   if (readSnapshot) {
     let failures = 0;
     let timer;

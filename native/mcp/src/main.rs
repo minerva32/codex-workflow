@@ -26,8 +26,7 @@ pub(crate) enum Event {
 }
 
 struct Server {
-    home: PathBuf,
-    bridge: PathBuf,
+    resource: resource::Cache,
     panels: Panels,
     polls: Polls,
 }
@@ -46,9 +45,8 @@ fn main() -> io::Result<()> {
         .name("workflow-stdin".to_owned())
         .spawn(move || read_input(&input))?;
     let mut server = Server {
+        resource: resource::Cache::new(&home, bridge),
         panels: Panels::new(home.join("workflow-panels"), session_home.join("sessions")),
-        home,
-        bridge,
         polls: Polls::new(sender),
     };
     let mut output = io::BufWriter::new(io::stdout().lock());
@@ -78,7 +76,7 @@ fn main() -> io::Result<()> {
 }
 
 impl Server {
-    fn handle(&mut self, message: Message) -> Option<rpc::Response> {
+    fn handle(&mut self, message: Message) -> Option<rpc::Response<'_>> {
         let (id, command) = match message {
             Message::Request { id, command } => (id, command),
             Message::Cancel(id) => {
@@ -90,15 +88,22 @@ impl Server {
             Err(error) => Err(error),
             Ok(Command::Immediate(value)) => Ok(value),
             Ok(Command::Static(result)) => {
-                return Some(rpc::Response::Static {
+                return Some(rpc::Response::Raw {
                     jsonrpc: "2.0",
                     id,
                     result,
                 });
             }
-            Ok(Command::Resource) => {
-                resource::read(&self.home, &self.bridge).map_err(|error| rpc::error(-32603, error))
-            }
+            Ok(Command::Resource) => match self.resource.read() {
+                Ok(result) => {
+                    return Some(rpc::Response::Raw {
+                        jsonrpc: "2.0",
+                        id,
+                        result,
+                    });
+                }
+                Err(error) => Err(rpc::error(-32603, error)),
+            },
             Ok(Command::Tool(call)) => {
                 let (id, value) = self.tool(id, call)?;
                 return Some(rpc::response(id, Ok(value)));
@@ -143,7 +148,7 @@ fn read_lines(sender: &Sender<Event>, input: impl BufRead) -> io::Result<()> {
     Ok(())
 }
 
-fn send(output: &mut impl Write, value: &rpc::Response) -> io::Result<()> {
+fn send(output: &mut impl Write, value: &rpc::Response<'_>) -> io::Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     output.write_all(b"\n")?;
     output.flush()

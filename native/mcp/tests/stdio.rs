@@ -624,3 +624,56 @@ fn wakes_waiting_reads_within_one_second_when_initial_transcript_is_created() {
             .contains("class=\"node in_progress\"")
     );
 }
+
+#[test]
+fn refreshes_mcp_app_resource_after_same_size_same_mtime_atomic_replacements() {
+    let mut client = Client::start();
+    let template = client
+        .directory
+        .join("../../skills/workflow-panel/scripts/workflow.html");
+    let bridge = client.directory.join("../../../panel.js");
+    let read = |client: &mut Client| client.rpc("resources/read", json!({"uri": URI}));
+    let initial = read(&mut client);
+    assert_eq!(read(&mut client), initial);
+
+    for (path, replacement, expected) in [
+        (
+            &template,
+            "<body><!-- workfl0w --></body>",
+            "<!-- workfl0w --><script>",
+        ),
+        (
+            &bridge,
+            r#"window.bridge = '!& </script>'"#,
+            r#"window.bridge = '!& <\/script>'"#,
+        ),
+    ] {
+        let original = fs::metadata(path).unwrap();
+        assert_eq!(original.len(), replacement.len() as u64);
+        let mtime = original.modified().unwrap();
+        let temp = path.with_extension("next");
+        fs::write(&temp, replacement).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        fs::rename(temp, path).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), mtime);
+
+        let updated = read(&mut client);
+        assert!(
+            updated["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+
+    fs::remove_file(&bridge).unwrap();
+    let id = client.request("resources/read", json!({"uri": URI}));
+    let missing = client.output.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(missing["id"], id);
+    assert_eq!(missing["error"]["code"], -32603);
+}

@@ -136,13 +136,19 @@ fn read_input(sender: &Sender<Event>) {
     }
 }
 
-fn read_lines(sender: &Sender<Event>, input: impl BufRead) -> io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
+fn read_lines(sender: &Sender<Event>, mut input: impl BufRead) -> io::Result<()> {
+    let mut line = String::new();
+    while input.read_line(&mut line)? != 0 {
         if let Ok(value) = serde_json::from_str(&line)
             && sender.send(Event::Input(value)).is_err()
         {
             break;
+        }
+        // Avoid retaining storage for unusually large requests for the life of the MCP process.
+        if line.capacity() > 256 * 1024 {
+            line = String::new();
+        } else {
+            line.clear();
         }
     }
     Ok(())

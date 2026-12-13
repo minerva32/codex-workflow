@@ -144,6 +144,12 @@ impl Agents {
                 step.status = phase;
                 changed = true;
             }
+            if let Some(continuity) = report.continuity
+                && Some(continuity) != step.continuity
+            {
+                step.continuity = Some(continuity);
+                changed = true;
+            }
         }
         Ok(changed)
     }
@@ -215,6 +221,7 @@ impl TrackedChild {
                 .context("Stage attempt number overflow")?;
             step.remember(previous);
             step.attempt = Some(attempt);
+            step.continuity = None;
         }
         if step.attempt() > NonZeroU64::MIN {
             step.progress = None;

@@ -54,6 +54,29 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Continuity {
+    Reused,
+    Replaced,
+}
+
+impl Continuity {
+    pub(crate) const fn attr(self) -> &'static str {
+        match self {
+            Self::Reused => r#" data-continuity="reused""#,
+            Self::Replaced => r#" data-continuity="replaced""#,
+        }
+    }
+}
+
+fn deserialize_optional_continuity<'de, D>(deserializer: D) -> Result<Option<Continuity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Continuity::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Plan {
     pub(crate) title: String,
@@ -95,6 +118,12 @@ pub(crate) struct Step {
     pub(crate) assignee: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) assignee_task: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) continuity: Option<Continuity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,6 +143,12 @@ pub(crate) struct Attempt {
     assignee: String,
     assignee_task: String,
     summary: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    continuity: Option<Continuity>,
 }
 
 impl Step {
@@ -149,6 +184,7 @@ impl Step {
                 .or(self.detail.as_ref())
                 .cloned()
                 .unwrap_or_default(),
+            continuity: self.continuity,
         })
     }
 }
@@ -305,6 +341,7 @@ impl Plan {
             } else if step.status != Status::Pending {
                 step.assignee = step.assignee.take().or(old.assignee);
                 step.assignee_task = step.assignee_task.take().or(old.assignee_task);
+                step.continuity = step.continuity.or(old.continuity);
             }
         }
     }
@@ -335,6 +372,7 @@ impl Plan {
                 step.attempt = old.attempt;
                 step.assignee = old.assignee.take();
                 step.assignee_task = old.assignee_task.take();
+                step.continuity = old.continuity.take();
                 step.progress = old.progress.take();
                 step.result = old.result.take();
             }

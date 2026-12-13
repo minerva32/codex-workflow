@@ -34,8 +34,9 @@ AGENT_STATES = {"started": "in_progress", "completed": "completed", "failed": "f
                 "interrupted": "cancelled", "cancelled": "cancelled"}
 TERMINAL = {"completed", "failed", "blocked", "cancelled"}
 ACTIVE = {"in_progress", "verifying"}
+CONTINUITIES = {"reused", "replaced"}
 POLL_INTERVAL = .15
-RETRY_GRACE = .75
+RETRY_GRACE = 90
 VIEWER_REQUEST_TIMEOUT: Final = 3.0
 VIEWER_MAX_CONNECTIONS: Final = 8
 
@@ -48,10 +49,30 @@ def atomic_write(path, content):
     temporary.replace(path)
 
 
+def validate_continuity(value):
+    if not isinstance(value, str) or value not in CONTINUITIES:
+        raise ValueError("Invalid continuity.")
+    return value
+
+
+def validate_step_continuity(step):
+    if "continuity" in step:
+        validate_continuity(step["continuity"])
+    if "history" in step:
+        history = step["history"]
+        if not isinstance(history, list):
+            raise ValueError("Invalid history.")
+        for entry in history:
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid history.")
+            if "continuity" in entry:
+                validate_continuity(entry["continuity"])
+
+
 def report_agent(directory, child, update):
     limits = {"progress": 240, "result": 700}
-    if not isinstance(update, dict) or not update or update.keys() - (limits.keys() | {"phase", "outcome"}):
-        raise ValueError("Report progress, result, phase, or outcome only.")
+    if not isinstance(update, dict) or not update or update.keys() - (limits.keys() | {"phase", "outcome", "continuity"}):
+        raise ValueError("Report progress, result, phase, outcome, or continuity only.")
     for field, limit in limits.items():
         if field in update and (not isinstance(update[field], str) or len(update[field]) > limit):
             raise ValueError(f"{field} must be text of at most {limit} characters.")
@@ -59,6 +80,8 @@ def report_agent(directory, child, update):
         raise ValueError("Invalid active phase.")
     if "outcome" in update and update["outcome"] not in TERMINAL:
         raise ValueError("Invalid terminal outcome.")
+    if "continuity" in update:
+        validate_continuity(update["continuity"])
     if not (directory / "viewer.json").is_file():
         raise ValueError("No prepared workflow for the parent chat.")
     reports = directory / "agent-reports"
@@ -75,9 +98,12 @@ def remember_attempt(step, previous):
     attempt = previous.get("attempt", 1)
     if any(item["attempt"] == attempt for item in history):
         return
-    history.append({"attempt": attempt, "state": STATUSES[previous["status"]], "assignee": previous.get("assignee", ""),
-                    "assignee_task": previous.get("assignee_task", ""),
-                    "summary": previous.get("result") or previous.get("progress") or previous.get("detail", "")})
+    entry = {"attempt": attempt, "state": STATUSES[previous["status"]], "assignee": previous.get("assignee", ""),
+             "assignee_task": previous.get("assignee_task", ""),
+             "summary": previous.get("result") or previous.get("progress") or previous.get("detail", "")}
+    if "continuity" in previous:
+        entry["continuity"] = validate_continuity(previous["continuity"])
+    history.append(entry)
 
 
 def restore_history(plan, path):
@@ -96,7 +122,7 @@ def restore_history(plan, path):
         if attempt > old_attempt:
             remember_attempt(step, old)
         elif step["status"] != "pending":
-            for field in ("assignee", "assignee_task"):
+            for field in ("assignee", "assignee_task", "continuity"):
                 if field in old:
                     step.setdefault(field, old[field])
 
@@ -153,10 +179,12 @@ def render(plan, template):
         nickname = step.get("assignee", "")
         assignee_task = step.get("assignee_task") or nickname
         assignee_label = f"{assignee_task} ({nickname})" if nickname and nickname != assignee_task else assignee_task
+        validate_step_continuity(step)
         detail = escape(step.get("detail", ""))
         progress_text = escape(step.get("progress", ""))
         result_text = escape(step.get("result", ""))
         history = escape(json.dumps(step.get("history", []), ensure_ascii=False))
+        continuity = f' data-continuity="{step["continuity"]}"' if "continuity" in step else ""
         dependencies = step.get("after", [])
         if any(type(index) is not int or not 1 <= index < number for index in dependencies):
             raise ValueError(f"Stage {number} must reference earlier prerequisites.")
@@ -172,7 +200,7 @@ def render(plan, template):
         described_by = f' aria-describedby="after-{number}"' if upstream else ""
         lanes[wave].append(f'''<li>
   <button class="node {status}" type="button" data-step="{number}" data-wave="{wave}" data-attempt="{attempt}"
-          data-after="{after}" data-detail="{detail}" data-progress="{progress_text}" data-result="{result_text}" data-history="{history}"
+          data-after="{after}" data-detail="{detail}" data-progress="{progress_text}" data-result="{result_text}" data-history="{history}"{continuity}
           aria-controls="detail" aria-pressed="false"{described_by}>
     <span class="node-name">{name}</span>
     <span class="node-meta"><span class="state">{state}</span><span class="node-assignee" title="{escape(assignee_label)}">{escape(assignee_task)}</span></span>
@@ -437,7 +465,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
         return report_cache[child][1]
 
     def refresh_terminal(step: dict, child: str) -> bool:
-        recorded_status, initial_result = terminal_events[child]
+        recorded_status, initial_result, initial_continuity = terminal_events[child]
         report = read_report(child)
         status = report.get("outcome", recorded_status) if recorded_status == "completed" else recorded_status
         result = report.get("result")
@@ -447,12 +475,26 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             if last_progress:
                 result += f"\n마지막 진행 보고\n{last_progress}"
         result = result or initial_result
-        changed = step["status"] != status or step.get("result") != result
+        reported_continuity = report.get("continuity")
+        continuity = (
+            reported_continuity
+            if isinstance(reported_continuity, str) and reported_continuity in CONTINUITIES
+            else initial_continuity
+        )
+        changed = (
+            step["status"] != status
+            or step.get("result") != result
+            or step.get("continuity") != continuity
+        )
         step["status"] = status
         if result is None:
             step.pop("result", None)
         else:
             step["result"] = result
+        if continuity is None:
+            step.pop("continuity", None)
+        else:
+            step["continuity"] = continuity
         return changed
 
     def refresh_reports():
@@ -471,7 +513,17 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
                 else:
                     nickname_retry[child] = monotonic() + 1
             report = read_report(child)
-            for field, value in (("progress", report.get("progress")), ("status", report.get("phase"))):
+            reported_continuity = report.get("continuity")
+            continuity = (
+                reported_continuity
+                if isinstance(reported_continuity, str) and reported_continuity in CONTINUITIES
+                else None
+            )
+            for field, value in (
+                ("progress", report.get("progress")),
+                ("status", report.get("phase")),
+                ("continuity", continuity),
+            ):
                 if value is not None and value != step.get(field):
                     step[field] = value
                     changed = True
@@ -530,6 +582,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
             if step["status"] in TERMINAL:
                 remember_attempt(step, step)
                 step["attempt"] = step.get("attempt", 1) + 1
+                step.pop("continuity", None)
             if step.get("attempt", 1) > 1:
                 step.pop("progress", None)
                 step.pop("result", None)
@@ -552,7 +605,7 @@ def track_agents(file, turn, steps, workers, publish, reports, transcript, sessi
                 nickname = agent_nickname(child, transcript, sessions)
                 if nickname:
                     step["assignee"] = nickname
-            terminal_events[child] = status, step.get("result")
+            terminal_events[child] = status, step.get("result"), step.get("continuity")
             refresh_terminal(step, child)
             status = step["status"]
         retry_deadline = None
@@ -591,6 +644,8 @@ def main():
     state = directory / "workflow-state.json"
     template = TEMPLATE.read_text(encoding="utf-8")
     plan = json.load(sys.stdin)
+    for step in plan["steps"]:
+        validate_step_continuity(step)
 
     def publish():
         document = render(plan, template)

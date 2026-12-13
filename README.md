@@ -1,27 +1,58 @@
+<div align="center">
+
+<img src="docs/assets/workflow-mark.svg" width="76" height="76" alt="" />
+
 # WorkFlow
 
-WorkFlow is a local Codex Desktop plugin and skill. It opens a horizontal, live task graph in the Codex side panel and follows the stages of a chat.
+Follow parallel agents, retries, and handoffs in the Codex Desktop side panel.
 
-## Example
+[Install](#install-on-macos) · [Demos](#demos) · [Releases](https://github.com/minerva32/codex-workflow/releases) · [Changelog](CHANGELOG.md)
 
-> Audit this TypeScript API client before release. Delegate API contracts, error handling, test coverage, performance, packaging, and documentation to six subagents. Start independent checks in parallel, retry only a failed check, and finish with a release recommendation.
+</div>
 
-![WorkFlow replay showing six audit tasks, moving dashed links, and a packaging retry](docs/assets/workflow-demo.gif)
+---
 
-*English demo replay in the WorkFlow desktop renderer. Moving dashes lead into running stages. When a stage completes, green strokes travel along its incoming links and wrap its outline.*
+## Demos
 
-- Watch parallel subagents start, finish, or stop. Each worker node shows its recorded Codex task name. The details also show its nickname when available.
-- Click a node to read its progress, result, or blocker. Retries reuse the same node and preserve previous attempts in a collapsed section.
-- Use the live Tasks list to see every stage in plan order and jump to its details. It sits below the graph details in the side panel and moves next to the stage details below the full-width graph in wide views.
-- Follow the active wave with the crosshair or drag the graph background to look around. When active stages are outside the viewport, use the arrow and count to jump to them. The panel follows the Codex theme.
-- Use the arrow keys to move between stages and waves, and Enter to open details. Hover over WorkFlow to see the version and MCP backend.
-- Keep one WorkFlow tab open across follow-ups in the same chat. The graph updates as new stages are prepared.
+> Review this TypeScript SDK for release. Run API contracts, error handling, test coverage, performance, packaging, and documentation checks in parallel, merge the findings, and write a release decision.
 
-[Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/minerva32/codex-workflow/releases)
+<p>
+  <img src="docs/assets/workflow-demo.gif" alt="WorkFlow dark-theme replay showing six concurrent TypeScript SDK release checks, merging findings, and auto-focusing a newly added release decision" width="100%" />
+</p>
+
+Six agents review the SDK in parallel. Follow the green paths as their findings converge on a release decision.
+
+### Adaptive Retry
+
+<p>
+  <img src="docs/assets/adaptive-retry.gif" alt="WorkFlow dark-theme replay showing a missing HTTP export where Finch resumes, Robin takes over, and attempt history opens" width="100%" />
+</p>
+
+Finch retries a missing export in the same conversation **↻**. Robin takes over in a new one **⇄**. Expand the node to compare both failed attempts.
+
+### Interactive Inspection
+
+<p>
+  <img src="docs/assets/interactive-inspection.gif" alt="WorkFlow dark-theme replay showing Iris sending Sage a schema and 72 test cases on a handoff arrow, followed by a return summary with two finished checks" width="100%" />
+</p>
+
+Select the arrow to see what Iris sent to Sage. When you return, the summary shows how many checks finished.
+
+> *All three demos are English dark-theme replays captured from the public WorkFlow desktop renderer with sample data.*
+
+## Navigation
+
+| Action | How |
+| --- | --- |
+| Inspect a stage or handoff | Click a node for progress, results, nickname, or attempt history, or click an arrow for recorded handoffs. |
+| Jump in plan order | Use the live Tasks list below the details in the side panel, or beside them in wide views. |
+| Follow or pan the graph | Click the crosshair to follow the active wave, drag to pan, or click the off-screen arrow badge. |
+| Move with the keyboard | Use arrow keys to step across stages and waves, and press Enter to open details. |
+| Check version and status | Hover over WorkFlow for the version and MCP backend. One tab stays live across follow-ups. |
 
 ## Install on macOS
 
-You need Codex Desktop with local MCP Apps and its `codex` CLI.
+WorkFlow pairs a local MCP App with a Codex skill. You need Codex Desktop with local MCP Apps and its `codex` CLI.
 
 ### Prebuilt package for Apple Silicon
 

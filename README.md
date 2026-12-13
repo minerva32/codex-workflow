@@ -89,6 +89,10 @@ codex plugin add workflow-dag@local-workflow
 
 If a native installation is already present, start Codex with `WORKFLOW_USE_LEGACY=1` in its environment to select both the Node.js MCP server and the Python watcher. Keep the legacy build's `server.mjs` available in the installed plugin. The MCP launcher looks for `node` on the Codex process's `PATH` and in the standard Homebrew locations for Apple Silicon and Intel Macs.
 
+## Optional Agy continuity example
+
+For teams delegating worker lanes through the `agy` CLI, [examples/agy/README.md](examples/agy/README.md) provides a small, optional, standalone Python adapter (`examples/agy/agy_lane.py`) and mock tests. It keeps per-lane conversation state local and private, resumes on ordinary follow-ups and first retries, rotates on a second consecutive retry with the same failure key, and reports only `{"continuity":"reused"}` or `{"continuity":"replaced"}` via `workflow --report-agent`.
+
 ## Local data
 
 The watcher reads local Codex session events and writes a per-chat snapshot under `~/.codex/workflow-panels/`. The plugin reads those snapshots to update the view. Subagent tracking depends on the session event format in your Codex build.

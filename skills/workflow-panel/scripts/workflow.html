@@ -190,6 +190,8 @@
     .node-meta .state { flex: none; }
     .node-assignee { color: var(--muted); font-size: .7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .node-assignee:empty { display: none; }
+    .node-continuity { flex: none; margin-inline-start: auto; color: var(--muted); font-size: .75rem; line-height: 1; opacity: .85; }
+    .node-continuity[data-continuity="replaced"] { color: color-mix(in srgb, var(--accent) 72%, var(--muted)); }
     .state::before { content: ''; display: inline-block; width: .46rem; height: .46rem; margin-inline-end: .35rem; border-radius: 50%; background: currentColor; vertical-align: .08rem; }
     :is(.in_progress, .verifying) .state { color: var(--accent); }
     .completed .state { color: var(--success); }
@@ -226,6 +228,10 @@
     .detail { margin-top: .7rem; padding: .8rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
     .detail h2 { font-size: .98rem; overflow-wrap: anywhere; }
     .detail-assignee { margin-top: .28rem; color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+    .detail-continuity { display: flex; align-items: baseline; gap: .32rem; margin-top: .24rem; color: var(--muted); font-size: .78rem; }
+    .detail-continuity[hidden] { display: none; }
+    .detail-continuity[data-continuity="replaced"] .detail-continuity-icon { color: var(--accent); }
+    .detail-continuity-icon { flex: none; font-size: .82rem; line-height: 1; }
     .stage-update { margin-top: .6rem; padding-top: .5rem; border-top: 1px solid var(--line); }
     .stage-update h3 { margin: 0 0 .14rem; color: var(--muted); font-size: .73rem; font-weight: 650; }
     .stage-update .summary { overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -255,6 +261,8 @@
     .attempt-count { margin-inline-start: .2rem; font-variant-numeric: tabular-nums; }
     .attempt-history ol { margin: .42rem 0 0; padding: 0 0 0 .82rem; list-style: none; }
     .attempt-history li + li { margin-top: .45rem; }
+    .attempt-continuity { display: inline-flex; align-items: baseline; gap: .2rem; margin-inline-start: .35rem; color: var(--muted); font-weight: 500; }
+    .attempt-continuity[data-continuity="replaced"] .attempt-continuity-icon { color: var(--accent); }
     .attempt-history li p { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
     dl { margin-top: .6rem; border-top: 1px solid var(--line); padding-top: .54rem; display: grid; gap: .27rem; }
     dl > div { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); align-items: start; gap: .45rem; font-size: .82rem; }
@@ -297,6 +305,11 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     || node.classList.contains('blocked') || node.classList.contains('cancelled');
   const isRestart = (previous, node) => previous && isActive(node) && (previous.dataset.attempt !== node.dataset.attempt
     || (!isActive(previous) && (Number(node.dataset.attempt) > 1 || !previous.classList.contains('pending'))));
+  const continuityKinds = {
+    reused: { kind: 'reused', icon: '↻', label: '기존 담당 재사용' },
+    replaced: { kind: 'replaced', icon: '⇄', label: '새 담당으로 교체' },
+  };
+  const continuityMeta = value => (value && Object.hasOwn(continuityKinds, value) ? continuityKinds[value] : null);
   let observedSizes = new WeakMap();
   let awaitingInitialResize = false;
   let lastGraphRect;
@@ -577,6 +590,37 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     return { nameEl, stateEl, assigneeEl, srEl };
   }
 
+  function syncNodeContinuity(info) {
+    const node = info.node;
+    const meta = continuityMeta(node.dataset.continuity);
+    if (!meta) {
+      if (info.continuityEl) {
+        info.continuityEl.remove();
+        info.continuityEl = null;
+      }
+      return;
+    }
+    let el = info.continuityEl;
+    if (!el || !node.contains(el)) {
+      el = document.createElement('span');
+      el.className = 'node-continuity';
+      const glyph = document.createElement('span');
+      glyph.className = 'node-continuity-icon';
+      glyph.setAttribute('aria-hidden', 'true');
+      const sr = document.createElement('span');
+      sr.className = 'sr-only';
+      el.append(glyph, sr);
+      (node.querySelector('.node-meta') ?? node).append(el);
+      info.continuityEl = el;
+    }
+    if (el.dataset.continuity !== meta.kind) {
+      el.dataset.continuity = meta.kind;
+      el.title = meta.label;
+      el.firstElementChild.textContent = meta.icon;
+      el.lastElementChild.textContent = ` · ${meta.label}`;
+    }
+  }
+
   function registerEdge(edge, from, to, isNew = false) {
     let route = edge.firstElementChild;
     let line = route?.nextElementSibling;
@@ -695,7 +739,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     for (const [id, node] of nodes) {
       const parts = nodeParts(node);
       const after = dependencies(node);
-      nodeInfo.set(id, { node, li: node.parentElement, ...parts, after, downstream: [] });
+      const info = { node, li: node.parentElement, ...parts, after, downstream: [], continuityEl: null };
+      nodeInfo.set(id, info);
+      syncNodeContinuity(info);
       if (isActive(node)) activeList.push(node);
     }
     for (const [id, info] of nodeInfo) {
@@ -723,6 +769,16 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       update.append(document.createElement('h3'), oldSummary);
     }
     const assigneeWrap = detail.querySelector('.detail-assignee');
+    const continuityWrap = document.createElement('p');
+    continuityWrap.className = 'detail-continuity';
+    continuityWrap.hidden = true;
+    const continuityIcon = document.createElement('span');
+    continuityIcon.className = 'detail-continuity-icon';
+    continuityIcon.setAttribute('aria-hidden', 'true');
+    const continuityText = document.createElement('span');
+    continuityText.className = 'detail-continuity-text';
+    continuityWrap.append(continuityIcon, continuityText);
+    (assigneeWrap ?? detail.querySelector('header')).after(continuityWrap);
     const updateWrap = detail.querySelector('.stage-update');
     const prereqWrap = document.createElement('div');
     prereqWrap.className = 'stage-prereqs';
@@ -747,6 +803,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       state: detail.querySelector('.state'),
       assigneeWrap,
       assigneeStrong: assigneeWrap?.querySelector('strong') ?? null,
+      continuityWrap,
+      continuityIcon,
+      continuityText,
       updateWrap,
       updateHeading: updateWrap.querySelector('h3'),
       updateSummary: updateWrap.querySelector('.summary'),
@@ -813,6 +872,16 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (refs.assigneeWrap) {
       setText(refs.assigneeStrong, assignee);
       if (refs.assigneeWrap.hidden !== !assignee) refs.assigneeWrap.hidden = !assignee;
+    }
+    const continuity = continuityMeta(selected.dataset.continuity);
+    if (continuity) {
+      setAttribute(refs.continuityWrap, 'data-continuity', continuity.kind);
+      setText(refs.continuityIcon, continuity.icon);
+      setText(refs.continuityText, continuity.label);
+      if (refs.continuityWrap.hidden) refs.continuityWrap.hidden = false;
+    } else {
+      refs.continuityWrap.removeAttribute('data-continuity');
+      if (!refs.continuityWrap.hidden) refs.continuityWrap.hidden = true;
     }
     const finished = status === 'completed' || status === 'failed' || status === 'blocked' || status === 'cancelled';
     const { progress, result, detail: description } = selected.dataset;
@@ -916,6 +985,18 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
           const workerLabel = [...new Set([attempt.assignee_task, attempt.assignee].filter(Boolean))].join(' · ');
           title.textContent = [`${attempt.attempt}차 시도`, attempt.state, workerLabel].filter(Boolean).join(' · ');
           item.append(title);
+          const attemptContinuity = continuityMeta(attempt.continuity);
+          if (attemptContinuity) {
+            const badge = document.createElement('span');
+            badge.className = 'attempt-continuity';
+            badge.dataset.continuity = attemptContinuity.kind;
+            const icon = document.createElement('span');
+            icon.className = 'attempt-continuity-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = attemptContinuity.icon;
+            badge.append(icon, ' ', attemptContinuity.label);
+            item.append(' ', badge);
+          }
           if (attempt.summary) {
             const summaryText = document.createElement('p');
             summaryText.textContent = attempt.summary;
@@ -1853,6 +1934,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       node.dataset[field] = value;
       detailChanged = true;
     }
+    const nextContinuity = update.dataset.continuity ?? '';
+    if ((node.dataset.continuity ?? '') !== nextContinuity) {
+      if (nextContinuity) node.dataset.continuity = nextContinuity;
+      else delete node.dataset.continuity;
+      detailChanged = true;
+    }
     if (attemptChanged && update.dataset.attempt) node.dataset.attempt = update.dataset.attempt;
     const nextParts = nodeParts(update);
     const nameChanged = setText(info.nameEl, nextParts.nameEl.textContent);
@@ -1871,6 +1958,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       info.assigneeEl = refreshed.assigneeEl;
       detailChanged = true;
     }
+    syncNodeContinuity(info);
     if (info.srEl && nextParts.srEl) setText(info.srEl, nextParts.srEl.textContent);
     if (stateChanged || nameChanged || stateTextChanged) syncTaskButton(info);
     if (stateChanged && !restarted && motionEnabled()) {

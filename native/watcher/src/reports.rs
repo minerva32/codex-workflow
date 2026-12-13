@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::model::{Status, Step};
+use crate::model::{Continuity, Status, Step};
 use crate::store::{
     ReadError, lock_file, private_dir, read_json, read_json_if_present, write_json,
 };
@@ -20,11 +20,13 @@ pub(crate) struct AgentReport {
     pub(crate) result: Option<String>,
     pub(crate) phase: Option<Status>,
     pub(crate) outcome: Option<Status>,
+    pub(crate) continuity: Option<Continuity>,
 }
 
 pub(crate) struct TerminalEvent {
     status: Status,
     initial_result: Option<String>,
+    initial_continuity: Option<Continuity>,
 }
 
 impl TerminalEvent {
@@ -32,6 +34,7 @@ impl TerminalEvent {
         Self {
             status,
             initial_result: step.result.clone(),
+            initial_continuity: step.continuity,
         }
     }
 
@@ -46,11 +49,16 @@ impl TerminalEvent {
         };
         let result = terminal_result(step, status, report)
             .or_else(|| self.initial_result.as_deref().map(Cow::Borrowed));
+        let continuity = report.continuity.or(self.initial_continuity);
         let result_changed = result.as_deref() != step.result.as_deref();
-        let changed = step.status != status || result_changed;
+        let continuity_changed = continuity != step.continuity;
+        let changed = step.status != status || result_changed || continuity_changed;
         step.status = status;
         if result_changed {
             step.result = result.map(Cow::into_owned);
+        }
+        if continuity_changed {
+            step.continuity = continuity;
         }
         changed
     }
@@ -89,10 +97,11 @@ pub(crate) fn report_agent(
 ) -> Result<()> {
     ensure!(
         !update.is_empty()
-            && update
-                .keys()
-                .all(|key| matches!(key.as_str(), "progress" | "result" | "phase" | "outcome")),
-        "Report progress, result, phase, or outcome only."
+            && update.keys().all(|key| matches!(
+                key.as_str(),
+                "progress" | "result" | "phase" | "outcome" | "continuity"
+            )),
+        "Report progress, result, phase, outcome, or continuity only."
     );
     for (field, limit) in [("progress", 240), ("result", 700)] {
         if let Some(value) = update.get(field) {
@@ -116,6 +125,14 @@ pub(crate) fn report_agent(
     ensure!(
         !update.contains_key("outcome") || status("outcome").is_some_and(Status::terminal),
         "Invalid terminal outcome."
+    );
+    ensure!(
+        !update.contains_key("continuity")
+            || update
+                .get("continuity")
+                .and_then(|value| Continuity::deserialize(value).ok())
+                .is_some(),
+        "Invalid continuity."
     );
     ensure!(
         directory.join("viewer.json").is_file(),
@@ -177,5 +194,61 @@ impl ReportCache {
             Err(error) => return Err(error.into()),
         }
         Ok(&self.report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validates_continuity_in_agent_reports_and_applies_on_terminal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("viewer.json"), "{}")?;
+        let child = Uuid::from_u128(7);
+
+        for bad in [
+            json!({"continuity": "fresh"}),
+            json!({"continuity": ""}),
+            json!({"continuity": null}),
+            json!({"continuity": 1}),
+            json!({"continuity": true}),
+            json!({"continuity": ["reused"]}),
+        ] {
+            let map = bad
+                .as_object()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("expected object"))?;
+            assert!(report_agent(dir.path(), child, map).is_err());
+        }
+
+        let valid = json!({"continuity": "reused", "phase": "verifying"})
+            .as_object()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("expected object"))?;
+        report_agent(dir.path(), child, valid)?;
+
+        let mut step: Step = serde_json::from_value(json!({
+            "name": "Worker",
+            "status": "verifying"
+        }))?;
+        let event = TerminalEvent::new(Status::Completed, &step);
+        let mut cache = ReportCache::new(&dir.path().join("agent-reports"), &child.to_string());
+        assert!(event.apply(&mut step, cache.get()?));
+        assert_eq!(step.continuity, Some(Continuity::Reused));
+
+        let late = json!({"continuity": "replaced", "result": "done"})
+            .as_object()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("expected object"))?;
+        report_agent(dir.path(), child, late)?;
+        // Force a fresh cache read regardless of filesystem timestamp granularity.
+        let mut fresh_cache =
+            ReportCache::new(&dir.path().join("agent-reports"), &child.to_string());
+        assert!(event.apply(&mut step, fresh_cache.get()?));
+        assert_eq!(step.continuity, Some(Continuity::Replaced));
+        assert_eq!(step.result.as_deref(), Some("done"));
+        Ok(())
     }
 }

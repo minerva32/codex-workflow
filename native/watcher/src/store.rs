@@ -264,4 +264,55 @@ mod tests {
         assert!(state.get("continues_from").is_none());
         Ok(())
     }
+
+    #[test]
+    fn preserves_continuity_on_same_attempt_and_resets_on_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::new(dir.path(), "<body><!-- workflow --></body>");
+        let initial: Plan = serde_json::from_value(json!({
+            "title": "Continuity Lifecycle",
+            "steps": [
+                {"name": "Tracked", "status": "in_progress", "agent": "alpha", "continuity": "reused"},
+                {"name": "Manual", "status": "failed", "continuity": "reused", "result": "failed pass"}
+            ]
+        }))?;
+        store.publish(&initial)?;
+
+        let mut same_attempt: Plan = serde_json::from_value(json!({
+            "title": "Continuity Lifecycle",
+            "steps": [
+                {"name": "Tracked", "status": "verifying", "agent": "alpha"},
+                {"name": "Manual", "status": "failed"}
+            ]
+        }))?;
+        store.restore(&mut same_attempt)?;
+        assert_eq!(
+            same_attempt.steps[0].continuity,
+            Some(crate::model::Continuity::Reused)
+        );
+        assert_eq!(
+            same_attempt.steps[1].continuity,
+            Some(crate::model::Continuity::Reused)
+        );
+
+        let mut live = same_attempt;
+        let revised: Plan = serde_json::from_value(json!({
+            "title": "Continuity Lifecycle",
+            "steps": [
+                {"name": "Tracked", "status": "pending", "agent": "alpha"},
+                {"name": "Manual", "status": "in_progress", "attempt": 2}
+            ]
+        }))?;
+        store.queue_revision(&revised)?;
+        store.apply_revision(&mut live)?;
+        assert_eq!(
+            live.steps[0].continuity,
+            Some(crate::model::Continuity::Reused)
+        );
+        assert_eq!(live.steps[1].continuity, None);
+        let serialized = serde_json::to_value(&live)?;
+        assert_eq!(serialized["steps"][1]["history"][0]["continuity"], "reused");
+        assert!(serialized["steps"][1].get("continuity").is_none());
+        Ok(())
+    }
 }

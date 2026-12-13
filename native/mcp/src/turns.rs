@@ -400,6 +400,7 @@ impl Turn {
                 attempt = 1,
                 detail = "",
                 history = "[]",
+                continuity = "",
                 described_by = "",
                 assignee_label = "",
                 assignee_task = "",

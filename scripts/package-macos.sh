@@ -20,5 +20,5 @@ git -c tar.umask=0022 -c 'tar.tar.gz.command=git archive gzip' archive \
   --add-file=workflow-dag/dist/workflow-mcp \
   --add-file=workflow-dag/dist/panel.js \
   --prefix="$release/" HEAD -- \
-  .agents README.md CHANGELOG.md CONTRIBUTING.md docs skills workflow-dag
+  .agents README.md CHANGELOG.md CONTRIBUTING.md docs examples skills workflow-dag
 (cd "$output" && shasum -a 256 "$archive" > SHA256SUMS)

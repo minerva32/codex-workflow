@@ -12,7 +12,7 @@ use crate::transcript::{Event, EventKind, PayloadKind, Sessions, Transcript};
 use crate::write_stdout;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const RETRY_GRACE: Duration = Duration::from_millis(750);
+const RETRY_GRACE: Duration = Duration::from_secs(90);
 
 pub(crate) struct Watch {
     agents: Agents,
@@ -119,5 +119,15 @@ impl Watch {
         bail!(
             "The turn ended or monitoring expired before all tracked agents reported a terminal event."
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_retry_grace_is_ninety_seconds() {
+        assert_eq!(RETRY_GRACE, Duration::from_secs(90));
     }
 }

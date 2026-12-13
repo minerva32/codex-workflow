@@ -348,8 +348,11 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
             "agent": "/root/alpha", "status": "in_progress", "timestamp": "fixture-time",
         }
         assert fixture.state()["steps"][0]["assignee"] == "처음 <&>"
-        fixture.report(CHILD, progress="trace", phase="verifying")
-        eventually(lambda: fixture.state()["steps"][0]["status"] == "verifying")
+        fixture.report(CHILD, progress="trace", phase="verifying", continuity="reused")
+        eventually(
+            lambda: fixture.state()["steps"][0]["status"] == "verifying"
+            and fixture.state()["steps"][0].get("continuity") == "reused"
+        )
         if rust:
             presence = fixture.directory / "panel-presence"
             presence.mkdir()
@@ -380,6 +383,7 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
             eventually(lambda: len(fixture.state()["steps"]) == 4)
             assert fixture.state()["steps"][0]["status"] == "verifying"
             assert fixture.state()["steps"][0]["progress"] == "trace"
+            assert fixture.state()["steps"][0]["continuity"] == "reused"
             assert "추가 점검" in http_check(ready["url"])
             revert = fixture.command_run(payload=BASE_PLAN)
             assert revert.returncode == 0, revert.stderr.decode()
@@ -394,13 +398,13 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert attempt["attempt"] == 2 and attempt["assignee_task"] == "retry"
         assert attempt["history"] == [{
             "attempt": 1, "state": "실패", "assignee": "처음 <&>",
-            "assignee_task": "alpha", "summary": "first failed",
+            "assignee_task": "alpha", "summary": "first failed", "continuity": "reused",
         }]
-        assert "progress" not in attempt and "result" not in attempt
+        assert "progress" not in attempt and "result" not in attempt and "continuity" not in attempt
         fixture.append(activity("failed", "alpha", CHILD), activity("started", "peer", PEER))
         assert read_line(watcher.stdout)["agent"] == "/root/peer"
         fixture.report(PEER, progress="last peer progress")
-        fixture.report(RETRY, result="second success")
+        fixture.report(RETRY, result="second success", continuity="replaced")
         fixture.append(activity("completed", "retry", RETRY))
         assert read_line(watcher.stdout)["status"] == "completed"
         assert fixture.state()["steps"][2]["status"] == "pending"
@@ -415,6 +419,8 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         parsed = Nodes()
         parsed.feed(html)
         assert len(parsed.nodes) == 3
+        assert parsed.nodes[0].get("data-continuity") == "replaced"
+        assert "data-continuity" not in parsed.nodes[1] and "data-continuity" not in parsed.nodes[2]
         assert parsed.nodes[2]["data-after"] == "1 2"
         assert parsed.nodes[0]["data-history"] == attempt["history"]
         assert "&lt;Alpha&gt;" in html
@@ -447,7 +453,97 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert [item["summary"] for item in blocked["steps"][0]["history"]] == [
             "first failed", "second success",
         ]
+        assert [item.get("continuity") for item in blocked["steps"][0]["history"]] == [
+            "reused", "replaced",
+        ]
+        assert "continuity" not in blocked["steps"][0]
+        continuity_snapshots_and_validation(fixture)
         return final, parsed.nodes, blocked
+
+
+def continuity_snapshots_and_validation(fixture: Fixture) -> None:
+    def publish(plan: Json) -> tuple[dict, list[dict[str, str | None | Json]]]:
+        result = fixture.command_run(payload=plan)
+        assert result.returncode == 0, result.stderr.decode()
+        parsed = Nodes()
+        parsed.feed((fixture.directory / "workflow.html").read_text())
+        return fixture.state(), parsed.nodes
+
+    state, nodes = publish({
+        "title": "Continuity Snapshot",
+        "steps": [
+            {"name": "Stage", "status": "in_progress", "continuity": "reused"},
+            {"name": "Plain", "status": "pending", "after": [1]},
+        ],
+    })
+    assert state["steps"][0]["continuity"] == "reused"
+    assert nodes[0].get("data-continuity") == "reused"
+    assert "data-continuity" not in nodes[1]
+
+    state, nodes = publish({
+        "title": "Continuity Snapshot",
+        "steps": [
+            {"name": "Stage", "status": "verifying"},
+            {"name": "Plain", "status": "pending", "after": [1]},
+        ],
+    })
+    assert state["steps"][0]["continuity"] == "reused"
+    assert nodes[0].get("data-continuity") == "reused"
+
+    state, nodes = publish({
+        "title": "Continuity Snapshot",
+        "steps": [
+            {"name": "Stage", "status": "failed", "continuity": "replaced", "result": "pass 1 failed"},
+            {"name": "Plain", "status": "pending", "after": [1]},
+        ],
+    })
+    assert state["steps"][0]["continuity"] == "replaced"
+    assert nodes[0].get("data-continuity") == "replaced"
+
+    state, nodes = publish({
+        "title": "Continuity Snapshot",
+        "steps": [
+            {"name": "Stage", "status": "in_progress", "attempt": 2},
+            {"name": "Plain", "status": "pending", "after": [1]},
+        ],
+    })
+    assert "continuity" not in state["steps"][0]
+    assert "data-continuity" not in nodes[0]
+    assert state["steps"][0]["history"][0]["continuity"] == "replaced"
+    assert nodes[0]["data-history"][0]["continuity"] == "replaced"
+
+    state, nodes = publish({
+        "title": "Continuity Snapshot",
+        "steps": [
+            {"name": "Stage", "status": "in_progress", "attempt": 3, "continuity": "reused"},
+            {"name": "Plain", "status": "pending", "after": [1]},
+        ],
+    })
+    assert state["steps"][0]["continuity"] == "reused"
+    assert nodes[0].get("data-continuity") == "reused"
+
+    for invalid in ("fresh", "", None, 1, True, ["reused"]):
+        bad_step = fixture.command_run(payload={
+            "title": "Bad Continuity",
+            "steps": [{"name": "Stage", "status": "pending", "continuity": invalid}],
+        })
+        assert bad_step.returncode != 0, f"Accepted invalid step continuity: {invalid!r}"
+        bad_history = fixture.command_run(payload={
+            "title": "Bad History Continuity",
+            "steps": [{
+                "name": "Stage",
+                "status": "pending",
+                "history": [{
+                    "attempt": 1, "state": "실패", "assignee": "",
+                    "assignee_task": "", "summary": "", "continuity": invalid,
+                }],
+            }],
+        })
+        assert bad_history.returncode != 0, f"Accepted invalid history continuity: {invalid!r}"
+        bad_report = fixture.command_run(
+            "--report-agent", PARENT, payload={"continuity": invalid}, thread=CHILD,
+        )
+        assert bad_report.returncode != 0, f"Accepted invalid report continuity: {invalid!r}"
 
 
 def concurrent_reports(fixture: Fixture) -> None:
@@ -473,6 +569,7 @@ def main(argv: Sequence[str]) -> None:
     options = parser.parse_args(argv)
     python_transcript_decoding()
     python_viewer_request_limits()
+    assert run_path(PYTHON[1])["RETRY_GRACE"] == 90
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         native_viewer_response_framing(options.binary.resolve(), base)

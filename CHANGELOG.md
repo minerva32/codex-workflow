@@ -6,12 +6,14 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Shared
 
+- Accept optional `continuity` (`reused` or `replaced`) fields in `workflow --report-agent` after verifying the actual conversation ID, extend the unused reserved retry grace window to 90 seconds, and add an optional standalone Python Agy continuity lane adapter and mock tests under `examples/agy/`.
 - Reuse unchanged legacy snapshots and trim the native and fallback MCP packages.
 - Strip native watcher release symbols to reduce the macOS download size.
 - Start native transcript watching faster when the active turn started near the end of a long session, and reuse the serialized MCP tools list.
 
 ### Desktop
 
+- Show `↻` (resumed conversation) and `⇄` (changed conversation) continuity indicators on stage nodes, details, and attempt history, even when the wrapper name differs.
 - Inspect recorded handoffs on graph arrows, including acknowledgement and attempt history.
 - Summarize completions, retries, recoveries and unresolved failures on return to a hidden panel.
 

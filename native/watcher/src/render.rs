@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 
 use anyhow::Result;
 
-use crate::model::{Plan, Status};
+use crate::model::{Continuity, Plan, Status};
 
 const TEMPLATE: &str = include_str!("../../../skills/workflow-panel/scripts/workflow.html");
 
@@ -245,6 +245,7 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
             progress_text = escape(step.progress.as_deref().unwrap_or_default()),
             result_text = escape(step.result.as_deref().unwrap_or_default()),
             history = history,
+            continuity = step.continuity.map_or("", Continuity::attr),
             described_by = described_by,
             name = name,
             state = state,
@@ -409,6 +410,75 @@ mod tests {
         }))?;
         let html = render(&unsafe_plan, "<body><!-- workflow --></body>", 13)?;
         assert!(!html.contains("WorkFlow request:"));
+        Ok(())
+    }
+
+    #[test]
+    fn renders_and_validates_optional_continuity_on_steps_and_history() -> Result<()> {
+        let plan: Plan = serde_json::from_value(json!({
+            "title": "Continuity",
+            "steps": [
+                {
+                    "name": "First",
+                    "status": "completed",
+                    "continuity": "reused"
+                },
+                {
+                    "name": "Second",
+                    "status": "in_progress",
+                    "after": [1],
+                    "attempt": 2,
+                    "continuity": "replaced",
+                    "history": [{
+                        "attempt": 1,
+                        "state": "실패",
+                        "assignee": "alpha",
+                        "assignee_task": "alpha",
+                        "summary": "first failed",
+                        "continuity": "reused"
+                    }]
+                },
+                {
+                    "name": "Third",
+                    "status": "pending",
+                    "after": [2]
+                }
+            ]
+        }))?;
+        plan.validate()?;
+        let html = render(&plan, "<body><!-- workflow --></body>", 21)?;
+        assert_eq!(html.matches(r#"data-continuity="reused""#).count(), 1);
+        assert_eq!(html.matches(r#"data-continuity="replaced""#).count(), 1);
+        assert!(html.contains("&quot;continuity&quot;:&quot;reused&quot;"));
+        assert!(!html.contains(r#"data-continuity="""#));
+
+        for invalid in [json!("fresh"), json!(""), json!(null), json!(1)] {
+            assert!(
+                serde_json::from_value::<Plan>(json!({
+                    "title": "Invalid step continuity",
+                    "steps": [{"name": "A", "status": "pending", "continuity": invalid}]
+                }))
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<Plan>(json!({
+                    "title": "Invalid history continuity",
+                    "steps": [{
+                        "name": "A",
+                        "status": "pending",
+                        "history": [{
+                            "attempt": 1,
+                            "state": "실패",
+                            "assignee": "",
+                            "assignee_task": "",
+                            "summary": "",
+                            "continuity": invalid
+                        }]
+                    }]
+                }))
+                .is_err()
+            );
+        }
         Ok(())
     }
 }

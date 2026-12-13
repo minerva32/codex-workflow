@@ -269,6 +269,16 @@
       .graph-tools .motion-toggle { display: none; }
       .node, .edge, .prereq-button { transition: none; }
     }
+    .edge[role="button"]:focus { outline: none; }
+    .edge[role="button"]:focus-visible .route { stroke: color-mix(in srgb, var(--accent) 22%, transparent); stroke-width: 10; }
+    .edge[role="button"] .route { visibility: visible; pointer-events: stroke; stroke: transparent; stroke-width: 16; cursor: pointer; }
+    .edge[role="button"] .tip { pointer-events: stroke; cursor: pointer; }
+    .edge[role="button"]:is(:hover, :focus-visible, [aria-expanded="true"]) { stroke: var(--accent); stroke-width: 2.2; }
+    .handoff-panel, .away-notice { margin-top: .65rem; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius); padding: .6rem .85rem; font-size: .83rem; overflow-wrap: anywhere; }
+    .away-notice { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+    .handoff-panel p { margin: .4rem 0 0; white-space: pre-wrap; }
+    .handoff-panel span { color: var(--accent); margin-right: .65rem; }
+    :is(.handoff-panel, .away-notice) button { float: right; background: none; color: var(--muted); border: 0; font-size: 1rem; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -1253,6 +1263,158 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     meta.hasFlow = true;
   }
 
+  const handoffPanel = document.createElement('section');
+  handoffPanel.className = 'handoff-panel';
+  handoffPanel.setAttribute('aria-label', '작업 인계');
+  const handoffTitle = document.createElement('strong');
+  const handoffBody = document.createElement('div');
+  const closeHandoff = document.createElement('button');
+  closeHandoff.type = 'button';
+  closeHandoff.textContent = '×';
+  closeHandoff.setAttribute('aria-label', '인계 내용 닫기');
+  handoffPanel.append(closeHandoff, handoffTitle, handoffBody);
+  let handoffKey;
+  let handoffs = new Map();
+
+  function showHandoff(key) {
+    handoffKey = key;
+    const items = handoffs.get(key);
+    if (!items) {
+      handoffPanel.remove();
+      return;
+    }
+    const {from, to} = items[0];
+    const source = nodes.get(String(from));
+    const target = nodes.get(String(to));
+    if (!source || !target) return showHandoff();
+    handoffTitle.textContent = nodeName(source) + ' → ' + nodeName(target);
+    handoffBody.replaceChildren();
+    for (const item of items) {
+      const row = document.createElement('p');
+      const label = document.createElement('span');
+      const previous = item.from_attempt !== Number(source.dataset.attempt)
+        || item.to_attempt !== Number(target.dataset.attempt);
+      label.textContent = (previous ? '이전 인계 · ' + item.from_attempt + '차 → ' + item.to_attempt + '차 · ' : '')
+        + (item.received ? '수신 확인' : '전달됨');
+      row.append(label, document.createTextNode(item.summary));
+      handoffBody.append(row);
+    }
+    if (!handoffPanel.isConnected) graph.parentElement.after(handoffPanel);
+  }
+
+  function readHandoffs(root) {
+    const records = JSON.parse(root.querySelector('progress')?.dataset.handoffs || '[]');
+    handoffs = new Map();
+    for (const item of records) {
+      const key = item.from + ':' + item.to;
+      if (!handoffs.has(key)) handoffs.set(key, []);
+      handoffs.get(key).push(item);
+    }
+  }
+
+  function syncHandoff(edge) {
+    const {from, to} = edge.dataset;
+    const key = from + ':' + to;
+    const enabled = handoffs.has(key) && nodes.has(from) && nodes.has(to) && !edge.classList.contains('waiting');
+    if (!enabled && !edge.hasAttribute('role')) return;
+    if (enabled) {
+      edge.ownerSVGElement.removeAttribute('aria-hidden');
+      edge.setAttribute('role', 'button');
+      edge.setAttribute('tabindex', '0');
+      edge.setAttribute('aria-label', nodeName(nodes.get(from)) + ' → ' + nodeName(nodes.get(to)) + ' 인계 내용');
+      edge.setAttribute('aria-expanded', String(key === handoffKey));
+    } else {
+      for (const attr of ['role', 'tabindex', 'aria-label', 'aria-expanded']) edge.removeAttribute(attr);
+    }
+  }
+
+  function toggleHandoff(edge) {
+    const key = edge.dataset.from + ':' + edge.dataset.to;
+    showHandoff(key === handoffKey ? undefined : key);
+    for (const item of edges.values()) syncHandoff(item);
+  }
+
+  closeHandoff.addEventListener('click', () => {
+    const edge = edges.get(handoffKey);
+    showHandoff();
+    if (edge) {
+      syncHandoff(edge);
+      edge.focus({preventScroll: true});
+    }
+  });
+  function activateHandoff(event) {
+    const edge = event.target.closest?.('.edge[role="button"]');
+    if (!edge || !graph.contains(edge)) return;
+    if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    toggleHandoff(edge);
+  }
+  document.addEventListener('click', activateHandoff, {signal});
+  document.addEventListener('keydown', activateHandoff, {signal});
+
+  const awayNotice = document.createElement('div');
+  awayNotice.className = 'away-notice';
+  const awayText = document.createElement('span');
+  awayText.setAttribute('role', 'status');
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.textContent = '×';
+  dismiss.setAttribute('aria-label', '변경 요약 닫기');
+  dismiss.addEventListener('click', () => awayNotice.remove());
+  awayNotice.append(awayText, dismiss);
+  let away;
+
+  function beginAbsence() {
+    awayNotice.remove();
+    const stages = new Map();
+    for (const [id, node] of nodes) {
+      stages.set(id, {name: nodeName(node), attempt: Number(node.dataset.attempt),
+        state: node.classList[1]});
+    }
+    away = {stages, title: main.querySelector('h1').textContent};
+  }
+
+  function summarizeReturn() {
+    if (!away || document.hidden) return;
+    const {stages, title} = away;
+    away = undefined;
+    if (title !== main.querySelector('h1').textContent) return;
+    let done = 0, retries = 0, recovered = 0, blocked = 0;
+    for (const [id, node] of nodes) {
+      const prior = stages.get(id);
+      const before = prior?.name === nodeName(node) ? prior : undefined;
+      const attempt = Number(node.dataset.attempt);
+      const state = node.classList[1];
+      const base = before?.attempt ?? 1;
+      if (prior?.state === state && prior.attempt === attempt) continue;
+      if (state !== 'pending' && before) retries += Math.max(0, attempt - base);
+      if (state === 'completed') {
+        done++;
+        if (before && (['failed', 'blocked'].includes(before.state) ||
+            JSON.parse(node.dataset.history || '[]').some(item =>
+              item.attempt >= base && ['실패', '막힘'].includes(item.state)))) recovered++;
+      }
+      if (['failed', 'blocked'].includes(state)) blocked++;
+    }
+    const counts = [];
+    if (done) counts.push('완료 ' + done);
+    if (retries) counts.push('재시도 ' + retries);
+    if (recovered) counts.push('복구 ' + recovered);
+    if (blocked) counts.push('실패·막힘 ' + blocked);
+    if (counts.length) {
+      awayText.textContent = '지난 확인 이후　' + counts.join(' · ');
+      main.querySelector('progress').after(awayNotice);
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      beginAbsence();
+    } else if (continuous || !readSnapshot) {
+      summarizeReturn();
+    }
+  }, {signal});
+
   function drawEdge(svg, sourceId, id, node, connector, previousNode) {
     const edge = edgeFor(svg, sourceId, id);
     const source = nodes.get(sourceId);
@@ -1265,6 +1427,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (edge.dataset.attempt !== node.dataset.attempt) edge.dataset.attempt = node.dataset.attempt;
     edge.classList.toggle('lead', !source);
     edge.classList.toggle('waiting', node.classList.contains('pending'));
+    syncHandoff(edge);
     const isConnected = selected === node || selected === source;
     edge.classList.toggle('connected', isConnected);
     if (isConnected) connectedEdges.add(edge);
@@ -1776,6 +1939,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
 
     const delta = patchNode(info, update);
     if (delta.stateChanged) rebuildActiveList();
+    if (handoffKey) showHandoff(handoffKey);
     if (delta.inspectorChanged) updateInspector(false, delta.nameChanged);
     if (delta.stateChanged || delta.attemptChanged) {
       followCurrentWork(delta.restarted ? info.node : undefined);
@@ -1791,6 +1955,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const incoming = indexNodes(next);
     const nextTop = next.querySelector('.top');
     const sameTurn = headerRefs.top.dataset.workflowTurn === nextTop.dataset.workflowTurn;
+    if (!sameTurn || main.querySelector('h1').textContent !== next.querySelector('h1').textContent) {
+      away = undefined;
+      awayNotice.remove();
+      showHandoff();
+    }
+    readHandoffs(next);
     let sameTopology = sameTurn
       && Boolean(headerRefs.followToggle) === Boolean(next.querySelector('.follow-toggle'))
       && Boolean(detailRefs.assigneeWrap) === Boolean(next.querySelector('.detail-assignee'))
@@ -1837,6 +2007,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       cancelCardMotions(true);
       main.replaceWith(next);
       main = next;
+      if (awayNotice.parentNode) main.querySelector('progress').after(awayNotice);
       mount(sameTurn ? selectedStep : undefined, sameTurn ? edges : undefined, previousNodes);
       setFollowing(following);
       const history = detailRefs.historyWrap;
@@ -1860,6 +2031,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       }
       syncMotionControl();
       followCurrentWork(restarted, shouldFollow);
+      if (handoffKey) showHandoff(handoffKey);
       drawEdges(previousNodes);
       revealNodes(previousCards);
       if (restarted) revealRetry(restarted);
@@ -1895,12 +2067,14 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (statusesChanged || attemptsChanged) followCurrentWork(restarted);
     else if (activeNameChanged) followCurrentWork(undefined, false);
     if (restarted) revealRetry(restarted);
+    if (handoffKey) showHandoff(handoffKey);
+    for (const edge of edges.values()) syncHandoff(edge);
     if (statusesChanged || attemptsChanged) scheduleEdges();
   }
 
   document.addEventListener('pointerdown', event => {
     if (pan || event.pointerType !== 'mouse' || event.button !== 0 || !graph.contains(event.target)) return;
-    if (event.target.closest('button, a, input, select, textarea, summary, [contenteditable]')) return;
+    if (event.target.closest('.edge[role=button], button, a, input, select, textarea, summary, [contenteditable]')) return;
     const viewport = graph.parentElement;
     if (viewport.scrollWidth <= viewport.clientWidth) return;
     pan = { viewport, pointerId: event.pointerId, startX: event.clientX, scrollLeft: viewport.scrollLeft, active: false };
@@ -2032,7 +2206,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (viewport.contains(event.target) && !viewport.contains(event.relatedTarget)) scheduleFollowCurrentWork();
   });
 
+  readHandoffs(main);
   mount();
+  if (document.hidden) beginAbsence();
   setFollowing(following);
   followCurrentWork();
   drawEdges();
@@ -2072,10 +2248,22 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     let failures = 0;
     let timer;
     let version = initialVersion;
+    let reading = false;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        scheduleEdges();
+        if (!reading && !continuous) {
+          clearTimeout(timer);
+          refresh();
+        }
+      }
+    }, {signal});
     async function refresh() {
       let delay = continuous ? 120 : activeList.length ? 850 : 2500;
       try {
         if (continuous || !document.hidden) {
+          reading = true;
+          const baseline = away;
           const update = await readSnapshot(version);
           if (signal?.aborted) return;
           const html = typeof update === 'string' ? update : update.main;
@@ -2104,6 +2292,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
           }
           if (typeof update !== 'string') version = update.version;
           if (failures >= 2) setText(connectionStatus, '');
+          if (baseline === away) summarizeReturn();
           failures = 0;
         }
       } catch {
@@ -2112,6 +2301,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         if (failures >= 2) setText(connectionStatus, '연결이 끊겨 마지막으로 확인한 상태를 표시합니다. 다시 연결하는 중입니다.');
         delay = 1800;
       }
+      reading = false;
       timer = setTimeout(refresh, delay);
     }
     timer = setTimeout(refresh, 0);

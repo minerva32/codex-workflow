@@ -35,6 +35,10 @@ CHILD, RETRY, PEER = (str(UUID(int=n)) for n in (1, 2, 3))
 TURN = "fixture-turn"
 BASE_PLAN = {
     "title": '검증 <&> "재시도"',
+    "handoffs": [{
+        "id": "review", "from": 1, "to": 3, "from_attempt": 1, "to_attempt": 1,
+        "summary": "Review <source> & check", "received": True,
+    }],
     "steps": [
         {"name": "<Alpha>", "status": "pending", "agent": "alpha", "retry_agents": ["retry"]},
         {"name": "Peer &", "status": "pending", "agent": "peer"},
@@ -414,6 +418,8 @@ def exercise(fixture: Fixture, *, rust: bool) -> tuple[dict, list[dict], dict]:
         assert parsed.nodes[2]["data-after"] == "1 2"
         assert parsed.nodes[0]["data-history"] == attempt["history"]
         assert "&lt;Alpha&gt;" in html
+        assert final["handoffs"] == BASE_PLAN["handoffs"]
+        assert 'data-handoffs="' in html and "Review &lt;source&gt; &amp; check" in html
         if rust:
             concurrent_reports(fixture)
 

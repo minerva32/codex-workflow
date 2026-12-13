@@ -48,3 +48,13 @@ When LazyCodex `ulw`/`ulw-execute` reopens a stage after a failed gate, blocker,
 The watcher consumes ready events before exiting and briefly waits for an unused reserved retry when its last tracked work fails. Re-arm before a later dispatch once the watcher has exited. A terminal report still belongs to its recorded child and attempt. Send it before returning so it can update the graph while monitoring is active.
 
 Enter short labels and findings only. Keep prompts, transcripts, secrets, and raw tool outputs out of the snapshot. The viewer serves only the generated HTML on loopback and exits after 15 minutes without requests.
+
+## Handoffs and return summary
+
+When actually handing off a result, include a top-level `handoffs` array in the full snapshot. Record the sending and receiving step numbers (1-based), their attempts, a unique event ID (letters, digits, hyphens or underscores), and a short, non-sensitive summary. Only record direct dependencies. Keep prior records in revisions and retry snapshots. Remap endpoints when reordering and drop removed dependencies. A dependency alone supplies no evidence of transmission.
+
+```json
+{"title":"Review","steps":[{"name":"Collect","status":"completed"},{"name":"Review","status":"in_progress","after":[1]}],"handoffs":[{"id":"sources_1","from":1,"to":2,"from_attempt":1,"to_attempt":1,"summary":"Three source references for review","received":false}]}
+```
+
+After a recipient confirms the item or demonstrates reading it, set `received` to true on that record and republish. Keep it false while unconfirmed. Use a fresh ID for each new transfer. Click a recorded connector or focus it and press Enter or Space to inspect the handoff. After returning to a hidden panel, review the summary of changes since leaving. Recovery counts are a subset of completed steps.

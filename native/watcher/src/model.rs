@@ -58,8 +58,23 @@ impl Status {
 pub(crate) struct Plan {
     pub(crate) title: String,
     pub(crate) steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) handoffs: Vec<Handoff>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Handoff {
+    id: String,
+    from: usize,
+    to: usize,
+    from_attempt: NonZeroU64,
+    to_attempt: NonZeroU64,
+    summary: String,
+    #[serde(default)]
+    received: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -190,6 +205,30 @@ impl Plan {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for item in &self.handoffs {
+            ensure!(
+                item.from > 0
+                    && item.to <= self.steps.len()
+                    && item.from < item.to
+                    && self.steps[item.to - 1].after().contains(&item.from)
+                    && item.from_attempt <= self.steps[item.from - 1].attempt()
+                    && item.to_attempt <= self.steps[item.to - 1].attempt(),
+                "Handoff must identify a dependency and existing attempts."
+            );
+            ensure!(
+                (1..=96).contains(&item.id.len())
+                    && item
+                        .id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    && seen.insert(&item.id)
+                    && !item.summary.trim().is_empty()
+                    && item.summary.chars().count() <= 320
+                    && !item.summary.chars().any(char::is_control),
+                "Supply a unique handoff ID and a short summary."
+            );
+        }
         ensure!(
             !self.steps.is_empty(),
             "Provide at least one workflow stage."

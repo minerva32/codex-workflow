@@ -101,6 +101,35 @@ def restore_history(plan, path):
                     step.setdefault(field, old[field])
 
 
+def handoff_attribute(plan):
+    records = plan.get("handoffs", [])
+    if not isinstance(records, list):
+        raise ValueError("Expected a handoff list.")
+    seen = set()
+    items = []
+    for record in records:
+        item = {"received": False, **record}
+        keys = ("id", "from", "to", "from_attempt", "to_attempt", "summary", "received")
+        if set(item) != set(keys) or type(item["received"]) is not bool:
+            raise ValueError("Invalid handoff fields.")
+        if any(type(item[k]) is not int or item[k] < 1 for k in keys[1:5]):
+            raise ValueError("Invalid handoff step or attempt.")
+        steps = plan["steps"]
+        source, target = item["from"], item["to"]
+        if not (source < target <= len(steps) and source in steps[target - 1].get("after", [])
+                and item["from_attempt"] <= steps[source - 1].get("attempt", 1)
+                and item["to_attempt"] <= steps[target - 1].get("attempt", 1)):
+            raise ValueError("Invalid handoff dependency or attempt.")
+        summary = item["summary"]
+        if (not isinstance(item["id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", item["id"])
+                or item["id"] in seen or not isinstance(summary, str) or not summary.strip()
+                or len(summary) > 320 or re.search(r"[\x00-\x1f\x7f-\x9f]", summary)):
+            raise ValueError("Invalid handoff ID or summary.")
+        seen.add(item["id"])
+        items.append({key: item[key] for key in keys})
+    return ' data-handoffs="' + escape(json.dumps(items, ensure_ascii=False, separators=(",", ":"))) + '"' if items else ""
+
+
 def render(plan, template):
     title = escape(plan["title"])
     steps = plan["steps"]
@@ -169,7 +198,7 @@ def render(plan, template):
       </button>
     </div>
   </div>
-  <progress value="{completed}" max="{len(steps)}" aria-label="완료한 단계"></progress>
+  <progress{handoff_attribute(plan)} value="{completed}" max="{len(steps)}" aria-label="완료한 단계"></progress>
   <div class="viewport" role="region" aria-label="WorkFlow 그래프" tabindex="0">
     <div id="workflow-graph" class="graph" style="--waves:{len(lanes)}">
       <svg class="edges" aria-hidden="true"></svg>

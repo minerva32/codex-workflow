@@ -13,7 +13,7 @@
       </button>
     </div>
   </div>
-  <progress value="{completed}" max="{step_count}" aria-label="완료한 단계"></progress>
+  <progress{handoffs} value="{completed}" max="{step_count}" aria-label="완료한 단계"></progress>
   <div class="viewport" role="region" aria-label="WorkFlow 그래프" tabindex="0">
     <div id="workflow-graph" class="graph" style="--waves:{lane_count}">
       <svg class="edges" aria-hidden="true"></svg>

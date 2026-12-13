@@ -130,6 +130,14 @@ impl fmt::Display for Rows<'_> {
 }
 
 pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<String> {
+    let handoffs = if plan.handoffs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#" data-handoffs="{}""#,
+            escape(&serde_json::to_string(&plan.handoffs)?)
+        )
+    };
     let step_count = plan.steps.len();
     let (mut completed, mut running) = (0usize, 0usize);
     for step in &plan.steps {
@@ -263,6 +271,7 @@ pub(crate) fn render(plan: &Plan, template: &str, authored: u128) -> Result<Stri
             lane_count = lane_count,
             completed = completed,
             progress = progress,
+            handoffs = handoffs,
             rows = Rows(&lanes),
         ),
         main_bytes,

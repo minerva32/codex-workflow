@@ -414,6 +414,7 @@ impl Turn {
             lane_count = complete,
             completed = completed,
             progress = progress,
+            handoffs = "",
             rows = rows,
         );
         let run = fingerprint(self.id.as_bytes());

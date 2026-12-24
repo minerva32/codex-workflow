@@ -53,6 +53,7 @@
     .motion-toggle[aria-pressed="false"] .resume-icon, .motion-toggle[aria-pressed="true"] .pause-icon { display: none; }
     .viewport { container-type: inline-size; margin-top: .8rem; max-block-size: max(10rem, calc(100dvh - 10.5rem)); overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--canvas); }
     .active-stages { inline-size: 5.4rem; padding: .15rem .25rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: var(--muted); font: inherit; font-size: .75rem; font-variant-numeric: tabular-nums; cursor: pointer; }
+    .active-stages.wide { inline-size: 7.4rem; }
     :root, .viewport { scrollbar-width: none; }
     ::-webkit-scrollbar { display: none; }
     .viewport.can-pan .graph { cursor: grab; }
@@ -78,7 +79,13 @@
       .workflow-body > * { min-width: 0; }
       .workflow-body > .detail { margin: 0; max-inline-size: none; }
       .workflow-tasks { box-sizing: border-box; padding: .68rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
-      .workflow-tasks h2 { margin-bottom: .45rem; color: var(--muted); font-size: .75rem; font-weight: 650; letter-spacing: .01em; }
+      .workflow-tasks header { margin-bottom: .45rem; align-items: center; }
+      .workflow-tasks h2 { color: var(--muted); font-size: .75rem; font-weight: 650; letter-spacing: .01em; }
+      .task-locate {
+        min-height: 2rem; padding: .2rem .45rem; border: 0; border-radius: .4rem;
+        background: transparent; color: var(--accent); font: inherit; font-size: .82rem; cursor: pointer;
+      }
+      .task-locate:hover { background: var(--selection); }
       .workflow-tasks ol { display: grid; gap: .18rem; list-style: none; margin: 0; padding: 0; }
       .workflow-task {
         position: relative; display: block; width: 100%; min-width: 0;
@@ -98,7 +105,7 @@
       .workflow-task:is([data-status="failed"], [data-status="blocked"])::before { background: var(--danger); opacity: 1; }
       .workflow-task:hover { background: color-mix(in srgb, var(--selection) 42%, transparent); }
       .workflow-task[aria-pressed="true"] { background: color-mix(in srgb, var(--selection) 72%, transparent); }
-      .workflow-task:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .workflow-task:focus-visible, .task-locate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       .workflow-task-name {
         overflow-wrap: anywhere; word-break: keep-all; -webkit-box-decoration-break: clone; box-decoration-break: clone;
         background-image: linear-gradient(currentColor, currentColor);
@@ -132,7 +139,8 @@
       }
     }
     .lane { display: flex; flex-direction: column; gap: .55rem; min-width: 0; padding: .45rem; border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: var(--radius); background: color-mix(in srgb, var(--card) 24%, transparent); }
-    .lane h2 { color: var(--muted); font-size: .68rem; line-height: 1.4; font-weight: 600; white-space: nowrap; }
+    .lane h2 { display: flex; justify-content: space-between; color: var(--muted); font-size: .68rem; line-height: 1.4; font-weight: 600; white-space: nowrap; }
+    .wave-count { font-variant-numeric: tabular-nums; }
     .lane:has(.in_progress, .verifying) h2 { color: var(--accent); }
     .lane ul { display: flex; flex: 1; flex-direction: column; justify-content: center; gap: .8rem; list-style: none; margin: 0; padding: 0; }
     .node {
@@ -664,6 +672,17 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const heading = document.createElement('h2');
     heading.id = 'workflow-tasks-heading';
     heading.textContent = 'Tasks';
+    const header = document.createElement('header');
+    header.append(heading);
+    // Tab then Enter cannot shorten a list of one or two stops.
+    if (nodes.size > 2) {
+      const locate = document.createElement('button');
+      locate.type = 'button';
+      locate.className = 'task-locate';
+      locate.textContent = '선택한 작업 찾기';
+      locate.addEventListener('click', () => taskButtons.get(selected.dataset.step).focus());
+      header.append(locate);
+    }
     const list = document.createElement('ol');
     const ordered = [...nodes.values()].sort((a, b) => Number(a.dataset.step) - Number(b.dataset.step));
     for (const node of ordered) {
@@ -696,7 +715,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       info.taskNameEl = label;
       info.taskStateEl = state;
     }
-    taskList.append(heading, list);
+    taskList.append(header, list);
     body.append(detail, taskList);
   }
 
@@ -710,6 +729,11 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     }
     setText(info.taskNameEl, info.nameEl.textContent);
     setText(info.taskStateEl, ` · ${info.stateEl.textContent}`);
+  }
+
+  function syncWaveCount({ heading, title, count, completed, total }) {
+    count.textContent = `${completed} / ${total}`;
+    heading.setAttribute('aria-label', `${title}, ${total}개 중 ${completed}개 완료`);
   }
 
   function mount(preferredStep, previousEdges = [], previousNodes) {
@@ -733,17 +757,28 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     graphSvg = graph.querySelector('.edges');
     main.querySelector('.graph-tools').prepend(activeStages);
     nodes = indexNodes(graph);
+    const waves = Array.from(graph.querySelectorAll('.lane h2'), heading => {
+      const count = document.createElement('span');
+      count.className = 'wave-count';
+      heading.append(count);
+      return { heading, title: heading.textContent, count, completed: 0, total: 0 };
+    });
     nodeInfo = new Map();
     activeList = [];
     activeChoicesDirty = true;
     for (const [id, node] of nodes) {
+      node.setAttribute('aria-keyshortcuts', 'Home End');
       const parts = nodeParts(node);
       const after = dependencies(node);
-      const info = { node, li: node.parentElement, ...parts, after, downstream: [], continuityEl: null };
+      const wave = waves[node.dataset.wave];
+      wave.total++;
+      if (node.classList.contains('completed')) wave.completed++;
+      const info = { node, wave, li: node.parentElement, ...parts, after, downstream: [], continuityEl: null };
       nodeInfo.set(id, info);
       syncNodeContinuity(info);
       if (isActive(node)) activeList.push(node);
     }
+    waves.forEach(syncWaveCount);
     for (const [id, info] of nodeInfo) {
       for (const depId of info.after) nodeInfo.get(depId)?.downstream.push(id);
     }
@@ -1797,15 +1832,20 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       }
       const viewport = graph.parentElement.getBoundingClientRect();
       const outside = [0, 0, 0, 0];
+      let count = 0;
       for (const node of activeList) {
         const bounds = node.getBoundingClientRect();
-        if (bounds.left < viewport.left - 1) outside[0]++;
-        if (bounds.right > viewport.right + 1) outside[1]++;
-        if (bounds.top < viewport.top - 1) outside[2]++;
-        if (bounds.bottom > viewport.bottom + 1) outside[3]++;
+        const left = bounds.left < viewport.left - 1;
+        const right = bounds.right > viewport.right + 1;
+        const above = bounds.top < viewport.top - 1;
+        const below = bounds.bottom > viewport.bottom + 1;
+        if (left || right || above || below) count++;
+        if (left) outside[0]++;
+        if (right) outside[1]++;
+        if (above) outside[2]++;
+        if (below) outside[3]++;
       }
-      const visible = outside[0] || outside[1] || outside[2] || outside[3];
-      if (visible) {
+      if (count) {
         let choicesChanged = false;
         if (activeChoicesDirty) {
           const choices = activeList.map(node => [node.dataset.step, `Wave ${Number(node.dataset.wave) + 1} · ${nodeInfo.get(node.dataset.step).nameEl.textContent}`]);
@@ -1814,10 +1854,14 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
           if (choicesChanged) activeChoices = choices;
           activeChoicesDirty = false;
         }
-        const outsideKey = outside.join(',');
+        const outsideKey = [count, ...outside].join(',');
         if (choicesChanged || outsideKey !== activeOutside) {
-          const [left, right, above, below] = outside;
-          const hint = [left && `← ${left}`, right && `${right} →`, above && `↑ ${above}`, below && `${below} ↓`].filter(Boolean).join(' ');
+          const arrows = ['←', '→', '↑', '↓'].filter((_, i) => outside[i]).join('');
+          const hint = `${count} ${arrows}`;
+          activeStages.classList.toggle('wide', count >= 10);
+          activeStages.setAttribute('aria-label', `진행 중인 작업으로 이동, 화면 밖 ${count}개`);
+          activeStages.title = ['왼쪽', '오른쪽', '위쪽', '아래쪽']
+            .map((name, i) => outside[i] && `${name} ${outside[i]}개`).filter(Boolean).join(', ');
           if (choicesChanged) {
             activeStages.replaceChildren(new Option(hint, ''), ...activeChoices.map(([id, label]) => new Option(label, id)));
           } else {
@@ -1829,7 +1873,7 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       } else {
         if (document.activeElement === activeStages) headerRefs.followToggle?.focus({preventScroll: true});
       }
-      activeStages.hidden = !visible;
+      activeStages.hidden = !count;
     });
   }
 
@@ -1926,7 +1970,14 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const stateChanged = node.className !== update.className;
     const attemptChanged = node.dataset.attempt !== update.dataset.attempt;
     const restarted = isRestart(node, update);
-    if (stateChanged) node.className = update.className;
+    if (stateChanged) {
+      const completed = update.classList.contains('completed');
+      if (completed !== node.classList.contains('completed')) {
+        info.wave.completed += completed ? 1 : -1;
+        syncWaveCount(info.wave);
+      }
+      node.className = update.className;
+    }
     let detailChanged = stateChanged;
     for (const field of ['detail', 'progress', 'result', 'history']) {
       const value = update.dataset[field] ?? '';
@@ -2066,11 +2117,12 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       endPan();
       const { scrollLeft, scrollTop } = graph.parentElement;
       const zoom = Number(graph.style.zoom) || 1;
-      const focused = document.activeElement;
-      const focusedTaskStep = main.contains(focused) ? focused?.dataset.taskStep : undefined;
-      const focusedPrereqStep = main.contains(focused) ? focused?.dataset.prereqStep : undefined;
+      const focused = main.contains(document.activeElement) ? document.activeElement : null;
+      const focusedStep = focused?.dataset.step;
+      const focusedTaskStep = focused?.dataset.taskStep;
+      const focusedPrereqStep = focused?.dataset.prereqStep;
       const control = ['.viewport', '.follow-toggle', '.motion-toggle', '.active-stages', '.attempt-history summary', '.steering-status']
-        .find(selector => main.contains(focused) && focused.matches(selector));
+        .find(selector => focused?.matches(selector));
       const selectedStep = selected.dataset.step;
       const historyWasOpen = detailRefs.historyWrap?.open;
       const previousNodes = sameTurn ? nodes : undefined;
@@ -2110,8 +2162,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
         graph.parentElement.scrollTo({left: scrollLeft, top: scrollTop, behavior: 'instant'});
         if (focusedPrereqStep && sameSelection) {
           detailRefs.prereqList.querySelector(`.prereq-button[data-prereq-step="${focusedPrereqStep}"]`)?.focus({preventScroll: true});
-        } else {
-          (focusedTaskStep ? taskButtons.get(focusedTaskStep) : nodes.get(focused?.dataset.step))?.focus({preventScroll: true});
+        } else if (focusedTaskStep || focusedStep) {
+          const target = focusedTaskStep ? taskButtons.get(focusedTaskStep) : nodes.get(focusedStep);
+          (target ?? selected).focus({preventScroll: true});
         }
       }
       if (control && (control !== '.attempt-history summary' || sameSelection && !history?.hidden)) {
@@ -2119,6 +2172,10 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
       }
       syncMotionControl();
       followCurrentWork(restarted, shouldFollow);
+      if (sameTurn && focused?.matches('.task-locate')) {
+        const target = taskList.querySelector('.task-locate') ?? taskButtons.get(selected.dataset.step);
+        target.focus({preventScroll: true});
+      }
       if (handoffKey) showHandoff(handoffKey);
       drawEdges(previousNodes);
       revealNodes(previousCards);
@@ -2194,16 +2251,23 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   }, {capture: true, passive: true});
 
   document.addEventListener('keydown', event => {
-    if (!event.key.startsWith('Arrow') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const node = event.target.closest('.node');
-    if (!node || !graph.contains(node)) return;
+    const { key, target: node } = event;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(key)) return;
+    if (!graph.contains(node) || !node.matches('.node')) return;
     const lane = node.closest('.lane');
     const siblings = [...lane.querySelectorAll('.node')];
     const index = siblings.indexOf(node);
-    const neighbor = event.key === 'ArrowLeft' ? lane.previousElementSibling : lane.nextElementSibling;
-    const adjacent = neighbor?.matches('.lane') ? [...neighbor.querySelectorAll('.node')] : [];
-    const target = event.key === 'ArrowUp' ? siblings[index - 1] : event.key === 'ArrowDown' ? siblings[index + 1]
-      : adjacent[Math.min(index, adjacent.length - 1)];
+    let target;
+    if (key === 'Home') target = siblings[0];
+    else if (key === 'End') target = siblings.at(-1);
+    else if (key === 'ArrowUp') target = siblings[index - 1];
+    else if (key === 'ArrowDown') target = siblings[index + 1];
+    else {
+      const neighbor = key === 'ArrowLeft' ? lane.previousElementSibling : lane.nextElementSibling;
+      const adjacent = neighbor?.matches('.lane') ? neighbor.querySelectorAll('.node') : [];
+      target = adjacent[Math.min(index, adjacent.length - 1)];
+    }
     event.preventDefault();
     if (!target) return;
     target.focus({preventScroll: true});
@@ -2262,6 +2326,11 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     if (taskButton) {
       const node = nodes.get(taskButton.dataset.taskStep);
       if (node) {
+        if (node === selected) {
+          node.focus({preventScroll: true});
+          node.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: motionEnabled() ? 'smooth' : 'instant'});
+          return;
+        }
         setFollowing(false);
         const previousZoom = graph.style.zoom;
         setGraphZoom(1);

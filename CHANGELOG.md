@@ -6,6 +6,10 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Shared
 
+- Use Home or End on a graph card to focus the first or last stage in its Wave without changing the selection.
+- Count each offscreen active stage once, even when it crosses two edges of the graph.
+- Show completed and total stages in each Wave heading, including updates on retry.
+- Keep keyboard focus on the selected stage when a plan update removes the focused graph or Tasks button. Leave focus outside the panel alone.
 - Accept optional `continuity` (`reused` or `replaced`) fields in `workflow --report-agent` after verifying the actual conversation ID, extend the unused reserved retry grace window to 90 seconds, and add an optional standalone Python Agy continuity lane adapter and mock tests under `examples/agy/`.
 - Reuse unchanged legacy snapshots and trim the native and fallback MCP packages.
 - Strip native watcher release symbols to reduce the macOS download size.
@@ -13,6 +17,8 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ### Desktop
 
+- Jump to the selected row from the Tasks heading in plans with three or more stages.
+- Bring the selected graph card back into view and focus it when you choose the same stage again in Tasks. Keep zoom and auto-follow unchanged.
 - Show `↻` (resumed conversation) and `⇄` (changed conversation) continuity indicators on stage nodes, details, and attempt history, even when the wrapper name differs.
 - Inspect recorded handoffs on graph arrows, including acknowledgement and attempt history.
 - Summarize completions, retries, recoveries and unresolved failures on return to a hidden panel.

@@ -45,9 +45,9 @@ Select the arrow to see what Iris sent to Sage. When you return, the summary sho
 | Action | How |
 | --- | --- |
 | Inspect a stage or handoff | Click a node for progress, results, nickname, or attempt history, or click an arrow for recorded handoffs. |
-| Jump in plan order | Use the live Tasks list below the details in the side panel, or beside them in wide views. |
+| Jump in plan order | Find Tasks below the details, or beside them in wide views. With three or more stages, use **선택한 작업 찾기** to focus the selected row. Activate that row to return to its card without changing zoom or auto-follow. |
 | Follow or pan the graph | Click the crosshair to follow the active wave, drag to pan, or click the off-screen arrow badge. |
-| Move with the keyboard | Use arrow keys to step across stages and waves, and press Enter to open details. |
+| Move with the keyboard | Use arrow keys to move between graph cards. Home and End focus the first and last cards in the same Wave. Press Enter or Space to open details. |
 | Check version and status | Hover over WorkFlow for the version and MCP backend. One tab stays live across follow-ups. |
 
 ## Install on macOS

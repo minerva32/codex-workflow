@@ -2018,10 +2018,9 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
     const activeNameChanged = nameChanged && isActive(node);
     if (activeNameChanged) activeChoicesDirty = true;
     const selectedInfo = selected ? nodeInfo.get(selected.dataset.step) : null;
-    const selectedPrereqChanged = Boolean(selectedInfo
+    const selectedPrereqChanged = Boolean((stateChanged || stateTextChanged || nameChanged) && selectedInfo
       && (selected.classList.contains('pending') || selected.classList.contains('blocked'))
-      && selectedInfo.after.includes(node.dataset.step)
-      && (stateChanged || stateTextChanged || nameChanged));
+      && selectedInfo.after.includes(node.dataset.step));
     return {
       stateChanged, attemptChanged, restarted, nameChanged,
       activeNameChanged,
@@ -2384,11 +2383,14 @@ function startWorkflowPanel(readSnapshot, { continuous = false, signal, initialV
   });
 
   function extractMainSlice(html) {
-    const start = html.indexOf('<main');
+    const start = html.search(/<main(?:\s[^<>]*)?>/);
     if (start === -1) return null;
-    const end = html.lastIndexOf('</main>');
-    if (end <= start) return null;
-    return html.slice(start, end + 7);
+    // Generated graphs contain no scripts. A script before the closing tag means a truncated graph.
+    const boundary = /<\/main>|<script\b/gi;
+    if (start) boundary.lastIndex = html.lastIndexOf('<\/script>', start) + 1;
+    const tag = boundary.exec(html);
+    if (!tag || tag.index <= start || tag[0][1] !== '/') return null;
+    return html.slice(start, boundary.lastIndex);
   }
 
   function parseMainElement(mainHtml) {

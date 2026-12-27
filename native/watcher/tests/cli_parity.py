@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr
 import fcntl
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -166,6 +166,10 @@ def http_check(url: str, mobile_url: str | None = None) -> str:
             with urlopen(endpoint, timeout=2) as response:
                 assert response.headers["Cache-Control"] == "no-store"
                 assert response.read().decode() == html
+        with urlopen(Request(mobile_url, method="HEAD"), timeout=2) as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.read() == b""
         invalid.extend((Request(mobile_url + "&_wf=invalid"), Request(url + "?_wf=1")))
         def read_viewer(endpoint: str) -> str:
             with urlopen(endpoint, timeout=2) as response:
@@ -221,6 +225,34 @@ def python_transcript_decoding() -> None:
         with redirect_stderr(StringIO()) as diagnostics:
             assert decode(nested) is None
         assert diagnostics.getvalue() == expected_diagnostic
+
+
+def python_viewer_probe() -> None:
+    reachable = run_path(PYTHON[1])["viewer_is_reachable"]
+    route = "/" + "a" * 27 + "/workflow"
+    url = f"http://127.0.0.1:9000{route}"
+    with patch("socket.create_connection") as connect:
+        for invalid in (None, url + "?mobile=1", url.replace("127.0.0.1", "example.org"),
+                        url.replace("9000", "65536"), url.replace("aa", "a", 1)):
+            assert not reachable({"url": invalid})
+        connect.assert_not_called()
+
+    for statuses, expected in (
+        ((200,), True), ((404, 200), True), ((405, 200), True), ((501, 200), True),
+        ((404, 404), False), ((500,), False), ((302,), False),
+    ):
+        sockets = [Mock() for _ in statuses]
+        for sock, status in zip(sockets, statuses):
+            sock.makefile.return_value = BytesIO(f"HTTP/1.0 {status} Test\r\n\r\n".encode())
+        with patch("socket.create_connection", side_effect=sockets):
+            assert reachable({"url": url}) is expected
+        for sock, method in zip(sockets, ("HEAD", "GET")):
+            request = sock.sendall.call_args.args[0]
+            assert request.startswith(f"{method} {route}?mobile=1 HTTP/".encode())
+            assert b"\r\nHost: 127.0.0.1:9000\r\n" in request
+            sock.close.assert_called()
+    with patch("socket.create_connection", side_effect=TimeoutError):
+        assert not reachable({"url": url})
 
 
 def python_viewer_request_limits() -> None:
@@ -568,6 +600,7 @@ def main(argv: Sequence[str]) -> None:
     parser.add_argument("binary", type=Path)
     options = parser.parse_args(argv)
     python_transcript_decoding()
+    python_viewer_probe()
     python_viewer_request_limits()
     assert run_path(PYTHON[1])["RETRY_GRACE"] == 90
     with tempfile.TemporaryDirectory() as directory:

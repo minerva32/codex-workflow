@@ -60,8 +60,8 @@ Download the `macos-arm64.tar.gz` package and `SHA256SUMS` from the [latest rele
 
 ```sh
 shasum -a 256 -c SHA256SUMS
-tar -xzf codex-workflow-v1.2.3-macos-arm64.tar.gz
-cd codex-workflow-v1.2.3
+tar -xzf codex-workflow-v1.2.4-macos-arm64.tar.gz
+cd codex-workflow-v1.2.4
 ```
 
 Use the filenames from the release you download, then continue to **Register the native build** below.

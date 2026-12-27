@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 from html import escape
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BufferedReader, RawIOBase
 import json
@@ -22,8 +23,6 @@ import tempfile
 from threading import BoundedSemaphore
 from time import monotonic, sleep
 from typing import Final
-from urllib.error import URLError
-from urllib.request import urlopen
 from uuid import UUID, uuid4
 
 
@@ -314,17 +313,30 @@ def serve(path: Path) -> None:
             if host in (f"127.0.0.1:{port}", f"localhost:{port}") and (
                 self.path in (route, mobile_route) or mobile_poll.fullmatch(self.path)
             ):
-                data = path.read_bytes()
+                try:
+                    if self.command == "HEAD":
+                        if not path.is_file():
+                            return self.send_error(500)
+                        with path.open("rb") as snapshot:
+                            length = os.fstat(snapshot.fileno()).st_size
+                    else:
+                        data = path.read_bytes()
+                        length = len(data)
+                except OSError:
+                    return self.send_error(500)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
-                self.wfile.write(data)
+                if self.command != "HEAD":
+                    self.wfile.write(data)
             else:
                 self.send_error(404)
+
+        do_HEAD = do_GET
 
         def log_message(self, *_):
             pass
@@ -344,10 +356,25 @@ def serve(path: Path) -> None:
 
 
 def viewer_is_reachable(viewer):
+    url = viewer.get("url")
+    if not isinstance(url, str):
+        return False
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})(/[A-Za-z0-9_-]{27}/workflow)", url)
+    if not match or int(match[1]) > 65535:
+        return False
+
+    def probe(method):
+        with closing(HTTPConnection("127.0.0.1", int(match[1]), timeout=1)) as connection:
+            connection.request(method, match[2] + "?mobile=1", headers={"Host": f"127.0.0.1:{match[1]}"})
+            with connection.getresponse() as response:
+                return response.status
+
     try:
-        with urlopen(viewer["url"] + "?mobile=1", timeout=1) as response:
-            return response.status == 200
-    except (KeyError, URLError, TimeoutError):
+        status = probe("HEAD")
+        if status in (404, 405, 501):
+            status = probe("GET")
+        return status == 200
+    except (OSError, HTTPException):
         return False
 
 

@@ -4,7 +4,13 @@ Each release increments the patch number by one, as in `1.2.0 → 1.2.1`.
 
 ## Unreleased
 
+## [1.2.4] · 2026-12-27
+
 ### Shared
+
+- Read just the graph on refresh and reject snapshots cut off before the viewer script.
+- Skip dependency scans when a stage's name and status are unchanged.
+- Check viewer availability with HEAD in the Python fallback and keep compatibility with older viewers.
 
 - Use Home or End on a graph card to focus the first or last stage in its Wave without changing the selection.
 - Count each offscreen active stage once, even when it crosses two edges of the graph.
